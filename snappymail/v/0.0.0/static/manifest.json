@@ -7,7 +7,7 @@
 	"theme_color": "#4a90e2",
 	"icons": [{
 		"src": "apple-touch-icon.png",
-		"sizes": "512x512",
+		"sizes": "64x64",
 		"type": "image/png"
 	}, {
 		"src": "android-icon.png",
@@ -19,7 +19,5 @@
 		"type": "image/png",
 		"purpose": "any maskable"
 	}],
-	"id": "/",
-	"start_url": "/",
-	"scope": "/"
+	"start_url": "../../../../"
 }
