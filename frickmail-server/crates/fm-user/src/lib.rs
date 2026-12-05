@@ -1288,6 +1288,17 @@ impl SqlxUserRepository {
         unified_inbox_messages(pool, user_id, limit).await
     }
 
+    /// Lists the mail accounts eligible for the *live* unified inbox:
+    /// accounts with stored IMAP credentials (account type `imap`) or OAuth
+    /// tokens (gmail/o365), including their connection secret so the router
+    /// can build a live session without one query per account.
+    pub async fn unified_inbox_accounts(
+        pool: &AnyPool,
+        user_id: i64,
+    ) -> Result<Vec<MailAccountConnectionSecret>> {
+        unified_inbox_accounts(pool, user_id).await
+    }
+
     pub async fn indexed_message_body(
         pool: &AnyPool,
         user_id: i64,
@@ -4203,6 +4214,51 @@ async fn unified_inbox_messages(
         .map_err(db_error)?
         .into_iter()
         .map(row_to_unified_inbox_message)
+        .collect()
+}
+
+async fn unified_inbox_accounts(
+    pool: &AnyPool,
+    user_id: i64,
+) -> Result<Vec<MailAccountConnectionSecret>> {
+    let mut conn = pool.acquire().await.map_err(db_error)?;
+    let backend = conn.backend_name().to_string();
+    let query = match backend.as_str() {
+        "PostgreSQL" => {
+            "SELECT id, email, type, imap_host, imap_port, imap_secure, login, \
+                encrypted_password, encrypted_oauth_refresh_token, oauth_tenant \
+             FROM frickmail_mail_accounts \
+             WHERE user_id = $1 AND type IN ('imap', 'gmail', 'o365') \
+               AND (encrypted_password IS NOT NULL AND octet_length(encrypted_password) > 0 \
+                    OR encrypted_oauth_refresh_token IS NOT NULL \
+                    AND octet_length(encrypted_oauth_refresh_token) > 0)"
+        }
+        "MySQL" => {
+            "SELECT id, email, type, imap_host, imap_port, imap_secure, login, \
+                encrypted_password, encrypted_oauth_refresh_token, oauth_tenant \
+             FROM frickmail_mail_accounts \
+             WHERE user_id = ? AND type IN ('imap', 'gmail', 'o365') \
+               AND (encrypted_password IS NOT NULL AND LENGTH(encrypted_password) > 0 \
+                    OR encrypted_oauth_refresh_token IS NOT NULL \
+                    AND LENGTH(encrypted_oauth_refresh_token) > 0)"
+        }
+        _ => {
+            "SELECT id, email, type, imap_host, imap_port, imap_secure, login, \
+                encrypted_password, encrypted_oauth_refresh_token, oauth_tenant \
+             FROM frickmail_mail_accounts \
+             WHERE user_id = ? AND type IN ('imap', 'gmail', 'o365') \
+               AND (encrypted_password IS NOT NULL AND length(encrypted_password) > 0 \
+                    OR encrypted_oauth_refresh_token IS NOT NULL \
+                    AND length(encrypted_oauth_refresh_token) > 0)"
+        }
+    };
+    sqlx::query(query)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(row_to_mail_account_connection_secret)
         .collect()
 }
 

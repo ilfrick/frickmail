@@ -589,6 +589,17 @@ pub struct LegacyNewMessage {
     pub from: String,
 }
 
+/// A single INBOX header fetched live for the unified inbox.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnifiedInboxHeader {
+    pub uid: u32,
+    pub subject: String,
+    /// Display form of the From header (name when present, else bare address).
+    pub from_display: String,
+    pub flags: Vec<String>,
+    pub internal_date_ts: i64,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LegacyMessageList {
     pub folder: LegacyFolderInformation,
@@ -1304,6 +1315,95 @@ pub async fn fetch_mailbox_status_with_credentials(
         uid_next: mailbox.uid_next,
         exists: mailbox.exists,
     })
+}
+
+/// Fetches the most recent `limit` INBOX message headers over a live IMAP
+/// session, mirroring the unified-inbox live fetch the legacy PHP webmail
+/// performed (connect, examine INBOX, take the last `limit` messages).
+///
+/// The returned headers are ordered newest-first by internal date;
+/// messages with no valid internal date sort last (same as the index query
+/// `ORDER BY date_ts DESC NULLS LAST`).
+pub async fn fetch_unified_inbox_headers_with_credentials(
+    config: ImapConnectionConfig,
+    credentials: &ImapCredentials,
+    limit: u32,
+) -> Result<Vec<UnifiedInboxHeader>> {
+    validate_mailbox("INBOX")?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut session = login_with_credentials(config, credentials).await?;
+    let mailbox = timeout_imap("examine unified inbox", session.examine("INBOX")).await?;
+    let total = mailbox.exists;
+    let Some(range) = message_list_sequence_range(total, 0, limit) else {
+        logout_quietly(session).await;
+        return Ok(Vec::new());
+    };
+
+    let query = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])";
+    let mut headers = {
+        let fetches =
+            timeout_imap("fetch unified inbox headers", session.fetch(range, query)).await?;
+
+        let mut headers = Vec::new();
+        pin_mut!(fetches);
+        while let Some(fetch) =
+            timeout_imap("read unified inbox header", fetches.try_next()).await?
+        {
+            let Some(uid) = fetch.uid else {
+                continue;
+            };
+            let raw_header = fetch.header().unwrap_or_default();
+            let subject =
+                legacy_message_subject(&legacy_decoded_header_value(raw_header, "Subject"));
+            let from_raw = legacy_decoded_header_value(raw_header, "From");
+            let from_display = unified_inbox_from_display(&from_raw);
+            let internal_date_ts = fetch
+                .internal_date()
+                .map(|value| value.timestamp())
+                .unwrap_or(0);
+            let flags = legacy_unique_flag_strings(
+                fetch.flags().map(|flag| legacy_message_flag_string(&flag)),
+            );
+            headers.push(UnifiedInboxHeader {
+                uid,
+                subject,
+                from_display,
+                flags,
+                internal_date_ts,
+            });
+        }
+        headers
+    };
+    logout_quietly(session).await;
+
+    // Newest first; undated messages sink to the end (matching index order).
+    headers.sort_by_key(|header| std::cmp::Reverse(header.internal_date_ts));
+    headers.truncate(limit as usize);
+    Ok(headers)
+}
+
+/// Renders a raw RFC 5322 From header to a display string: the RDL (display
+/// name) when present, otherwise the bare address. Mirrors how the legacy
+/// PHP envelope mapping selects `display name or address`.
+fn unified_inbox_from_display(raw: &str) -> String {
+    let raw = legacy_php_trim(raw);
+    let raw = raw.trim_matches(['"', '\'']);
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(angle) = raw.rfind('<') {
+        if raw.ends_with('>') {
+            let name = raw[..angle].trim().trim_matches(['"', '\'']).trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+            return legacy_php_trim(&raw[angle + 1..raw.len() - 1]).to_string();
+        }
+    }
+    raw.to_string()
 }
 
 pub async fn fetch_legacy_folders(

@@ -50,10 +50,10 @@ use fm_imap::{
     fetch_legacy_message_threads_cached, fetch_mailbox_acl_with_credentials,
     fetch_mailbox_status_with_credentials, fetch_message_body_preview_with_credentials,
     fetch_mime_part_bounded_with_credentials, fetch_raw_folder_messages_with_credentials,
-    fetch_raw_message_with_credentials, legacy_message_cache_key, legacy_message_hash,
-    legacy_message_list_cache_key, legacy_message_list_params_hash,
-    legacy_message_list_visible_uids_cached, login_with_credentials,
-    move_messages_with_credentials, rename_mailbox_with_credentials,
+    fetch_raw_message_with_credentials, fetch_unified_inbox_headers_with_credentials,
+    legacy_message_cache_key, legacy_message_hash, legacy_message_list_cache_key,
+    legacy_message_list_params_hash, legacy_message_list_visible_uids_cached,
+    login_with_credentials, move_messages_with_credentials, rename_mailbox_with_credentials,
     set_mailbox_acl_with_credentials, set_mailbox_metadata_with_credentials,
     set_mailbox_subscription_with_credentials, store_message_flag,
     store_message_flag_with_credentials, store_message_keyword_with_credentials,
@@ -63,7 +63,7 @@ use fm_imap::{
     LegacyFolderInformation, LegacyMessageList, LegacyMessageListRequest, LegacyNamespaces,
     MailboxAclEntry, MailboxMetadata, MailboxStatus, RawFolderFetchLimits, RuleAction,
     RuleCondition, RuleConditionField, RuleConditionOp, RuleConditionsLogic, RuleExecutionPlan,
-    RuleExecutionReport,
+    RuleExecutionReport, UnifiedInboxHeader,
 };
 use fm_mime::{
     parse_body, parse_body_part_text, ParsedAuthStatuses, ParsedDraftInfo, ParsedMessageAttachment,
@@ -14637,12 +14637,38 @@ async fn native_frickmail_search(
     }
 }
 
+/// Bound for a single unified-inbox live IMAP header fetch.
+const UNIFIED_INBOX_FETCH_DEADLINE: Duration = Duration::from_secs(15);
+
 async fn native_frickmail_unified_inbox(
     state: &AppState,
     original_action: &str,
     payload: &Value,
     session: &fm_session::Session,
 ) -> Response {
+    native_frickmail_unified_inbox_with_fetcher(
+        state,
+        original_action,
+        payload,
+        session,
+        |config, credentials, limit| async move {
+            fetch_unified_inbox_headers_with_credentials(config, &credentials, limit).await
+        },
+    )
+    .await
+}
+
+async fn native_frickmail_unified_inbox_with_fetcher<F, Fut>(
+    state: &AppState,
+    original_action: &str,
+    payload: &Value,
+    session: &fm_session::Session,
+    fetcher: F,
+) -> Response
+where
+    F: Fn(ImapConnectionConfig, ImapCredentials, u32) -> Fut,
+    Fut: std::future::Future<Output = fm_core::Result<Vec<UnifiedInboxHeader>>>,
+{
     let Some(user) = (match load_session_user(state, original_action, session).await {
         Ok(user) => user,
         Err(response) => return response,
@@ -14654,12 +14680,146 @@ async fn native_frickmail_unified_inbox(
         return json_result_error(original_action, "Frickmail database is not configured");
     };
 
-    match SqlxUserRepository::unified_inbox_messages(
-        pool,
-        user.user_id,
-        payload_search_limit(payload),
+    let limit = payload_search_limit(payload) as u32;
+
+    let accounts = match SqlxUserRepository::unified_inbox_accounts(pool, user.user_id).await {
+        Ok(accounts) => accounts,
+        Err(err) => return json_result_error(original_action, &err.public_message()),
+    };
+
+    // No live IMAP accounts available: fall back to the indexed snapshot so
+    // the endpoint still behaves (and existing behavior is preserved).
+    if accounts.is_empty() {
+        return native_frickmail_unified_inbox_indexed(
+            state,
+            original_action,
+            payload,
+            session,
+            user.user_id,
+        )
+        .await;
+    }
+
+    let credential_key = match load_session_credential_key(original_action, session).await {
+        Ok(credential_key) => credential_key,
+        Err(response) => return response,
+    };
+
+    let mut messages = Vec::new();
+    let mut errors = Vec::new();
+    let mut reached_accounts = false;
+
+    for account in accounts {
+        let account_label = if account.email.is_empty() {
+            account.id.to_string()
+        } else {
+            account.email.clone()
+        };
+
+        let (config, credentials) = match imap_action_connection_for_account(
+            state,
+            &account,
+            &credential_key,
+            &ProductionOAuthTokenRefresher,
+        )
+        .await
+        {
+            Ok(connection) => connection,
+            Err(message) => {
+                errors.push(format!("{account_label}: {message}"));
+                continue;
+            }
+        };
+
+        let fetched = match tokio::time::timeout(
+            UNIFIED_INBOX_FETCH_DEADLINE,
+            fetcher(config, credentials, limit),
+        )
+        .await
+        {
+            Ok(Ok(headers)) => headers,
+            Ok(Err(err)) => {
+                errors.push(format!("{}: {}", account_label, err.public_message()));
+                continue;
+            }
+            Err(_) => {
+                errors.push(format!("{account_label}: timed out"));
+                continue;
+            }
+        };
+
+        reached_accounts = true;
+        for header in fetched {
+            let is_seen = header
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("\\seen"));
+            messages.push(fm_user::UnifiedInboxMessage {
+                account_id: account.id,
+                account_email: account.email.clone(),
+                folder: "INBOX".to_string(),
+                imap_uid: header.uid as i64,
+                message_id: None,
+                subject: Some(header.subject),
+                from_display: header.from_display,
+                from_addr: None,
+                from_name: None,
+                date_ts: header.internal_date_ts,
+                snippet: None,
+                flags: header.flags,
+                is_seen,
+            });
+        }
+    }
+
+    // Every account errored: surface the errors (matching the legacy PHP
+    // unified inbox) instead of a misleading empty success.
+    if !reached_accounts {
+        return json_value_envelope(
+            StatusCode::OK,
+            original_action,
+            json!({
+                "Result": {
+                    "ok": true,
+                    "messages": [],
+                    "errors": errors
+                }
+            }),
+        );
+    }
+
+    // Merge across accounts, newest-first, undated sinking to the end.
+    messages.sort_by(|a, b| b.date_ts.cmp(&a.date_ts));
+    messages.truncate(limit as usize);
+
+    json_value_envelope(
+        StatusCode::OK,
+        original_action,
+        json!({
+            "Result": {
+                "ok": true,
+                "messages": messages,
+                "errors": errors
+            }
+        }),
     )
-    .await
+}
+
+/// Serves the indexed message-index snapshot (previous unified-inbox behavior).
+async fn native_frickmail_unified_inbox_indexed(
+    state: &AppState,
+    original_action: &str,
+    payload: &Value,
+    session: &fm_session::Session,
+    user_id: i64,
+) -> Response {
+    let _ = session;
+    let Some(pool) = state.db_pool() else {
+        return json_result_error(original_action, "Frickmail database is not configured");
+    };
+
+    match SqlxUserRepository::unified_inbox_messages(pool, user_id, payload_search_limit(payload))
+        .await
     {
         Ok(messages) => json_value_envelope(
             StatusCode::OK,
@@ -24690,7 +24850,9 @@ mod tests {
 
     use super::calendar;
     use super::contacts;
-    use super::{legacy_json_action, SqlxUserRepository, JSON_BODY_LIMIT_BYTES};
+    use super::{
+        legacy_json_action, SqlxUserRepository, UnifiedInboxHeader, JSON_BODY_LIMIT_BYTES,
+    };
     use crate::{build_router, AppState};
 
     type ExportMessageCapture = Arc<Mutex<Option<(String, String, String, u32)>>>;
@@ -30080,13 +30242,13 @@ mod tests {
         seed_mail_account(&pool, 1314, 152, "Other", true).await;
         seed_mail_account(&pool, 1315, 151, "OAuthOnly", false).await;
         seed_mail_account(&pool, 1316, 151, "NoPassword", false).await;
-        sqlx::query("UPDATE frickmail_mail_accounts SET type = 'gmail' WHERE id = ?")
-            .bind(1315_i64)
+        sqlx::query("UPDATE frickmail_mail_accounts SET encrypted_password = '' WHERE id = ?")
+            .bind(1316_i64)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE frickmail_mail_accounts SET encrypted_password = NULL WHERE id = ?")
-            .bind(1316_i64)
+        sqlx::query("UPDATE frickmail_mail_accounts SET type = 'gmail' WHERE id = ?")
+            .bind(1315_i64)
             .execute(&pool)
             .await
             .unwrap();
@@ -30195,11 +30357,12 @@ mod tests {
         let state = AppState::with_db_pool(test_config(None), Some(pool));
         let session = authenticated_session(151, "unified", None).await;
 
-        let response = super::native_frickmail_unified_inbox(
+        let response = super::native_frickmail_unified_inbox_indexed(
             &state,
             "PluginFrickmailUnifiedInbox",
             &json!({"limit": 1}),
             &session,
+            151,
         )
         .await;
         let body = read_json(response).await;
@@ -30217,6 +30380,95 @@ mod tests {
         assert_eq!(messages[0]["date_ts"], 1_780_394_400);
         assert_eq!(messages[0]["is_seen"], true);
         assert_eq!(messages[0]["flags"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn native_frickmail_unified_inbox_live_fetches_across_accounts() {
+        let pool = user_db_pool().await;
+        create_mail_account_tables(&pool).await;
+        seed_user(&pool, 153, "unified-live", Some("[EMAIL]")).await;
+        seed_mail_account(&pool, 1320, 153, "Work", true).await;
+        seed_mail_account(&pool, 1321, 153, "Personal", false).await;
+        sqlx::query("UPDATE frickmail_mail_accounts SET imap_host = ? WHERE id = ?")
+            .bind("imap.personal.example")
+            .bind(1321_i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let key = [47_u8; fm_user::CREDENTIAL_KEY_BYTES];
+        for account_id in [1320_i64, 1321_i64] {
+            set_mail_account_password_blob(
+                &pool,
+                account_id,
+                Some(fm_user::encrypt_account_secret("imap-secret", &key).unwrap()),
+            )
+            .await;
+        }
+        let state = AppState::with_db_pool(test_config(None), Some(pool));
+        let session = credential_session(153, "unified-live", Some("[EMAIL]"), &key).await;
+
+        let response = super::native_frickmail_unified_inbox_with_fetcher(
+            &state,
+            "PluginFrickmailUnifiedInbox",
+            &json!({ "limit": 3 }),
+            &session,
+            |config, _credentials, _limit| async move {
+                // Work account (1320) → two messages, newest first.
+                if config.host == "imap.example.com" {
+                    Ok(vec![
+                        UnifiedInboxHeader {
+                            uid: 10,
+                            subject: "Work new".to_string(),
+                            from_display: "Carole King".to_string(),
+                            flags: vec!["\\seen".to_string()],
+                            internal_date_ts: 1_800_000_000,
+                        },
+                        UnifiedInboxHeader {
+                            uid: 9,
+                            subject: "Work old".to_string(),
+                            from_display: "[EMAIL]".to_string(),
+                            flags: vec![],
+                            internal_date_ts: 1_700_000_000,
+                        },
+                    ])
+                } else {
+                    // Personal account (1321) → one older, undated header.
+                    Ok(vec![UnifiedInboxHeader {
+                        uid: 5,
+                        subject: "Personal".to_string(),
+                        from_display: "Ann Arbor".to_string(),
+                        flags: vec!["\\Seen".to_string()],
+                        internal_date_ts: 0,
+                    }])
+                }
+            },
+        )
+        .await;
+        let body = read_json(response).await;
+
+        assert_eq!(body["Action"], "PluginFrickmailUnifiedInbox");
+        assert_eq!(body["Result"]["ok"], true);
+        let errors = body["Result"]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 0);
+        let messages = body["Result"]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.len(),
+            3,
+            "unexpected live inbox response: {body:?}"
+        );
+        // Newest-first merge across both accounts, undated sinking last.
+        assert_eq!(messages[0]["account_id"], 1320);
+        assert_eq!(messages[0]["uid"], 10);
+        assert_eq!(messages[0]["subject"], "Work new");
+        assert_eq!(messages[0]["from"], "Carole King");
+        assert_eq!(messages[0]["date_ts"], 1_800_000_000);
+        assert_eq!(messages[0]["is_seen"], true);
+        assert_eq!(messages[1]["account_id"], 1320);
+        assert_eq!(messages[1]["uid"], 9);
+        assert_eq!(messages[2]["account_id"], 1321);
+        assert_eq!(messages[2]["subject"], "Personal");
+        assert_eq!(messages[2]["date_ts"], 0);
+        assert_eq!(messages[2]["is_seen"], true);
     }
 
     #[tokio::test]
