@@ -764,16 +764,21 @@ body.fm-app #app > [data-fm="nav"] {
 	color: var(--fm-text);
 }
 
+/* The brand mark is the original SnappyMail envelope logo (`static/images/
+   snappymail-logo.png`), not a drawn tile: it is an <img>, so it carries no
+   background/font styling of its own. That asset is a monochrome black
+   envelope on transparency, so on the dark chrome (the default palette) it
+   has to be inverted to stay legible; the light theme uses it as-is. */
 #app [data-fm="nav-brand"] [data-fm="brand-mark"] {
-	display: inline-grid;
-	place-items: center;
 	width: 1.5rem;
 	height: 1.5rem;
-	border-radius: 7px;
-	background: linear-gradient(135deg, var(--fm-accent), var(--fm-teal));
-	color: #fff;
-	font-size: 0.95rem;
-	font-weight: 800;
+	flex-shrink: 0;
+	object-fit: contain;
+	filter: invert(1);
+}
+
+html[data-fm-theme="light"] #app [data-fm="nav-brand"] [data-fm="brand-mark"] {
+	filter: none;
 }
 
 #app [data-fm="nav-spacer"] {
@@ -1057,6 +1062,188 @@ body.fm-app #app > [data-fm="message-bar"] {
 	cursor: pointer;
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   Three-pane mail layout (default screen, Thunderbird-like).
+
+   One grid, three columns: folder tree, message list, reading pane. The
+   `data-pane-*` flags on the container are the persisted Settings toggles
+   (`threepane_folders`, `threepane_list`, `threepane_preview`); a hidden pane
+   is not rendered at all, so the column set is decided per flag combination
+   rather than by collapsing an empty column. Every column scrolls on its own
+   so a long folder tree never drags the message list with it.
+   ═══════════════════════════════════════════════════════════════ */
+body.fm-app #app > [data-fm="threepane"] {
+	display: grid;
+	grid-template-columns: 240px minmax(320px, 1fr) minmax(360px, 1.4fr);
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow: hidden;
+	padding: 0;
+}
+
+/* Only the list: it takes the whole width. */
+body.fm-app #app > [data-fm="threepane"][data-pane-folders="0"][data-pane-preview="0"] {
+	grid-template-columns: 1fr;
+}
+
+/* Folders + list, no reading pane. */
+body.fm-app #app > [data-fm="threepane"][data-pane-preview="0"] {
+	grid-template-columns: 240px minmax(320px, 1fr);
+}
+
+/* List + reading pane, no folder tree. */
+body.fm-app #app > [data-fm="threepane"][data-pane-folders="0"] {
+	grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.4fr);
+}
+
+/* List and preview both off: the folder tree keeps its own readable width and
+   the leftover column is dropped rather than left as a blank strip. The
+   preview can never outlive the list (`threePaneLayout` forces it off). */
+body.fm-app #app > [data-fm="threepane"][data-pane-list="0"] {
+	grid-template-columns: 1fr;
+}
+
+#app [data-fm="threepane"] > [data-fm="pane"] {
+	min-width: 0;
+	overflow-y: auto;
+	padding: 0;
+}
+
+/* The folder tree column carries the sidebar chrome; the other two are the
+   document surface. */
+#app [data-fm="threepane"] > [data-fm="pane"][data-pane="folders"] {
+	background: var(--fm-panel);
+	border-right: 1px solid var(--fm-border);
+}
+
+#app [data-fm="threepane"] > [data-fm="pane"][data-pane="list"] {
+	border-right: 1px solid var(--fm-border);
+}
+
+/* Pane headings: a small, quiet label per column, the way a mail client
+   titles its panes. */
+#app [data-fm="threepane"] [data-fm="pane-head"] {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	padding: 0.5rem 0.9rem;
+	background: var(--fm-panel);
+	border-bottom: 1px solid var(--fm-border);
+	color: var(--fm-muted);
+	font-size: 0.78rem;
+	text-transform: uppercase;
+	letter-spacing: 0.06em;
+}
+
+/* The folder list in the sidebar is a vertical tree, not the wrapped chips
+   the single-pane screen used. */
+#app [data-fm="threepane"] [data-fm="folders"] {
+	display: block;
+	margin: 0;
+	padding: 0.5rem 0.4rem;
+}
+
+#app [data-fm="threepane"] [data-fm="folder"] {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.5rem;
+	border: 1px solid transparent;
+	border-radius: 7px;
+	padding: 0.45rem 0.6rem;
+	margin-bottom: 0.15rem;
+}
+
+#app [data-fm="threepane"] [data-fm="folder"]:hover {
+	background: var(--fm-hover);
+}
+
+#app [data-fm="threepane"] [data-fm="folder"][data-current] {
+	background: var(--fm-accent-soft);
+	border-color: transparent;
+	color: var(--fm-text);
+}
+
+#app [data-fm="threepane"] [data-fm="folder-name"] {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+/* The folder toolbar inside the list pane is a pane header, not the sticky
+   window-level bar the single-pane screen used. */
+#app [data-fm="threepane"] [data-fm="folder-toolbar"] {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	padding: 0.45rem 0.9rem;
+}
+
+#app [data-fm="threepane"] [data-fm="list"] {
+	margin: 0;
+	padding: 0;
+}
+
+/* List rows: sender + subject stack in the narrow middle column, with the
+   date on its own line, instead of the three-column row of a full-width list. */
+#app [data-fm="threepane"] [data-fm="list"] [data-fm="message"] {
+	grid-template-columns: 1fr auto;
+	grid-template-areas:
+		"from date"
+		"subject subject";
+	gap: 0.1rem 0.5rem;
+	padding: 0.5rem 0.9rem;
+}
+
+#app [data-fm="threepane"] [data-fm="list"] [data-fm="from"] {
+	grid-area: from;
+}
+
+#app [data-fm="threepane"] [data-fm="list"] [data-fm="subject"] {
+	grid-area: subject;
+}
+
+#app [data-fm="threepane"] [data-fm="list"] [data-fm="date"] {
+	grid-area: date;
+}
+
+#app [data-fm="threepane"] [data-fm="message"][data-selected] {
+	background: var(--fm-selected);
+}
+
+/* The reading pane body fills its column; the sandboxed frame scrolls with
+   the pane rather than owning a fixed height. */
+#app [data-fm="threepane"] [data-pane="preview"] {
+	padding: 0 0 1rem;
+}
+
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="toolbar"] {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	padding: 0.45rem 0.9rem;
+}
+
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="headers"],
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="image-bar"],
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="body"],
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="body-plain"],
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="attachments"],
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="empty"] {
+	margin-left: 0.9rem;
+	margin-right: 0.9rem;
+}
+
+#app [data-fm="threepane"] [data-pane="preview"] [data-fm="body"] {
+	width: calc(100% - 1.8rem);
+	min-height: 24rem;
+}
+
+#app [data-fm="threepane"] [data-fm="empty"] {
+	padding: 1.25rem 0.9rem;
+	color: var(--fm-muted);
+}
+
 /* ── Settings hub ── */
 body.fm-app #app > [data-fm="settings-layout"] {
 	display: grid;
@@ -1102,6 +1289,31 @@ body.fm-app #app > [data-fm="settings-layout"] {
 #app [data-fm="settings-panel"] {
 	padding: 1rem 1.25rem;
 	overflow-y: auto;
+}
+
+/* Layout toggles in Settings: one row per panel, the hint on its own line so
+   the label stays scannable. */
+#app [data-fm="layout-toggle"] {
+	display: grid;
+	grid-template-columns: auto 1fr;
+	gap: 0 0.55rem;
+	margin: 0 0 0.75rem;
+	cursor: pointer;
+}
+
+#app [data-fm="layout-toggle"] input[type="checkbox"] {
+	margin-top: 0.2rem;
+}
+
+#app [data-fm="layout-label"] {
+	color: var(--fm-text);
+	font-size: 0.9rem;
+}
+
+#app [data-fm="layout-hint"] {
+	grid-column: 2;
+	color: var(--fm-muted);
+	font-size: 0.78rem;
 }
 
 /* ── Colour accents ── */
@@ -1280,6 +1492,42 @@ body.fm-app #app > [data-fm="settings-layout"] {
 	min-width: 12rem;
 	max-height: 7rem;
 	overflow-y: auto;
+}
+
+/* Narrow window: a 240px folder tree plus a 320px list plus a 360px reading
+   pane cannot fit, so the three-pane grid collapses to a single scrolling
+   column with the panes stacked in reading order. */
+@media (max-width: 64rem) {
+	body.fm-app #app > [data-fm="threepane"],
+	body.fm-app #app > [data-fm="threepane"][data-pane-preview="0"],
+	body.fm-app #app > [data-fm="threepane"][data-pane-folders="0"],
+	body.fm-app #app > [data-fm="threepane"][data-pane-list="0"] {
+		grid-template-columns: 1fr;
+		overflow-y: auto;
+	}
+
+	#app [data-fm="threepane"] > [data-fm="pane"] {
+		overflow-y: visible;
+	}
+
+	/* Stacked panes scroll with the page, so their headings stop being sticky. */
+	#app [data-fm="threepane"] [data-fm="pane-head"] {
+		position: static;
+	}
+
+	#app [data-fm="threepane"] > [data-fm="pane"][data-pane="folders"] {
+		border-right: 0;
+		border-bottom: 1px solid var(--fm-border);
+	}
+
+	#app [data-fm="threepane"] > [data-fm="pane"][data-pane="list"] {
+		border-right: 0;
+		border-bottom: 1px solid var(--fm-border);
+	}
+
+	#app [data-fm="threepane"] [data-fm="body"] {
+		min-height: 16rem;
+	}
 }
 
 /* Narrow window: the section menu becomes a horizontal scroller, otherwise its

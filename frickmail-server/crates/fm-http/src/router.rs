@@ -14789,7 +14789,7 @@ where
     }
 
     // Merge across accounts, newest-first, undated sinking to the end.
-    messages.sort_by(|a, b| b.date_ts.cmp(&a.date_ts));
+    messages.sort_by_key(|b| std::cmp::Reverse(b.date_ts));
     messages.truncate(limit as usize);
 
     json_value_envelope(

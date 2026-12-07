@@ -6723,6 +6723,25 @@ fn preference_schema() -> Vec<PreferenceSpec> {
                 allowed: &["all", "pending", "completed"],
             },
         },
+        // Three-pane mail layout (Thunderbird-like): folders on the left, the
+        // message list in the middle, the reading pane on the right. Each
+        // panel can be hidden from the Settings hub; all three default to on,
+        // which is the layout a mail client is expected to open with.
+        PreferenceSpec {
+            key: "threepane_folders",
+            default: json!(true),
+            kind: PreferenceKind::Bool,
+        },
+        PreferenceSpec {
+            key: "threepane_list",
+            default: json!(true),
+            kind: PreferenceKind::Bool,
+        },
+        PreferenceSpec {
+            key: "threepane_preview",
+            default: json!(true),
+            kind: PreferenceKind::Bool,
+        },
     ]
 }
 
@@ -7710,7 +7729,35 @@ mod tests {
         assert_eq!(prefs["smime_auto_sign"], false);
         assert_eq!(prefs["unified_inbox_limit"], 40);
         assert_eq!(prefs["notifications_accounts"], Value::Null);
+        // The three-pane layout defaults to every panel visible.
+        assert_eq!(prefs["threepane_folders"], true);
+        assert_eq!(prefs["threepane_list"], true);
+        assert_eq!(prefs["threepane_preview"], true);
         assert!(prefs.get("unrelated").is_none());
+    }
+
+    #[test]
+    fn preferences_three_pane_panels_accept_booleans_only() {
+        let clean = clean_preferences_patch(&json!({
+            "threepane_folders": false,
+            "threepane_list": "0",
+            "threepane_preview": "1",
+        }));
+
+        assert_eq!(clean["threepane_folders"], false);
+        assert_eq!(clean["threepane_list"], false);
+        assert_eq!(clean["threepane_preview"], true);
+
+        // Stored values round-trip through `preferences_from_settings`, so a
+        // hidden panel survives the next read of the settings blob.
+        let prefs = preferences_from_settings(&json!({
+            "threepane_folders": false,
+            "threepane_list": true,
+            "threepane_preview": false,
+        }));
+        assert_eq!(prefs["threepane_folders"], false);
+        assert_eq!(prefs["threepane_list"], true);
+        assert_eq!(prefs["threepane_preview"], false);
     }
 
     #[test]
@@ -7729,6 +7776,8 @@ mod tests {
         assert_eq!(clean["smime_auto_sign"], false);
         assert_eq!(clean["tasks_default_tab"], "completed");
         assert_eq!(clean["notifications_accounts"], json!([1, 0, 3]));
+        // Keys absent from the patch stay out of it, three-pane panels included.
+        assert!(clean.get("threepane_folders").is_none());
         assert!(clean.get("ignored").is_none());
     }
 

@@ -78,10 +78,22 @@ export function renderUnifiedRow(message) {
 /// Renders the list for a `GET /unified-inbox` data payload. Pure.
 export function renderUnifiedInbox(data) {
 	const messages = data && Array.isArray(data.messages) ? data.messages : [];
-	if (!messages.length) {
-		return '<p data-fm="empty">Unified inbox is empty.</p>';
+	const errors = data && Array.isArray(data.errors)
+		? data.errors.filter(error => typeof error === 'string' && error.trim())
+		: [];
+	let warning = '';
+	if (errors.length) {
+		const summary = data.source === 'indexed'
+			? (messages.length ? "Couldn't refresh the unified inbox. Showing previously indexed messages."
+				: "Couldn't refresh the unified inbox. No previously indexed messages are available.")
+			: "Some accounts couldn't be refreshed. The results may be incomplete.";
+		warning = '<section data-fm="unified-warning" role="status"><p>' + escapeHtml(summary)
+			+ '</p><ul>' + errors.map(error => '<li>' + escapeHtml(error) + '</li>').join('') + '</ul></section>';
 	}
-	return '<ul data-fm="unified">' + messages.map(renderUnifiedRow).join('') + '</ul>';
+	if (!messages.length) {
+		return warning || '<p data-fm="empty">Unified inbox is empty.</p>';
+	}
+	return warning + '<ul data-fm="unified">' + messages.map(renderUnifiedRow).join('') + '</ul>';
 }
 
 /// Runs a search through the client. Thin I/O wrapper.

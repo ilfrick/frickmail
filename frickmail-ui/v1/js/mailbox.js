@@ -41,15 +41,21 @@ export function formatTimestamp(timestamp) {
 	}
 }
 
-/// Renders one message row. Pure.
-export function renderMessageRow(message) {
+/// Renders one message row. `selected` is the uid currently open in the
+/// reading pane (three-pane layout), so the row can be marked as current the
+/// same way `renderFolderRow` marks the current folder. Pure.
+export function renderMessageRow(message, selected) {
 	const uid = Number(message && message.uid) || 0;
+	const isSelected = uid !== 0 && Number(selected) === uid;
 	const subject = escapeHtml(message && message.subject ? message.subject : '(no subject)');
 	const from = escapeHtml(message && message.from ? message.from : '');
 	const date = escapeHtml(formatTimestamp(message && message.date_timestamp));
 	const unread = message && message.flags && message.flags.indexOf('\\seen') === -1;
 	return (
-		'<li data-fm="message" data-uid="' + uid + '"' + (unread ? ' data-unseen="1"' : '') + '>'
+		'<li data-fm="message" data-uid="' + uid + '"'
+		+ (unread ? ' data-unseen="1"' : '')
+		+ (isSelected ? ' data-selected="1"' : '')
+		+ '>'
 		+ '<span data-fm="from">' + from + '</span>'
 		+ '<span data-fm="subject">' + subject + '</span>'
 		+ '<time data-fm="date">' + date + '</time>'
@@ -57,13 +63,17 @@ export function renderMessageRow(message) {
 	);
 }
 
-/// Renders the mailbox list for a `GET /messages` data payload. Pure.
-export function renderMailbox(data) {
+/// Renders the mailbox list for a `GET /messages` data payload. `selected`
+/// marks the message open in the reading pane; omit it for the single-pane
+/// list, where no message is current. Pure.
+export function renderMailbox(data, selected) {
 	const messages = data && Array.isArray(data.messages) ? data.messages : [];
 	if (!messages.length) {
 		return '<p data-fm="empty">No messages in this folder.</p>';
 	}
-	return '<ul data-fm="list">' + messages.map(renderMessageRow).join('') + '</ul>';
+	return '<ul data-fm="list">'
+		+ messages.map((message) => renderMessageRow(message, selected)).join('')
+		+ '</ul>';
 }
 
 /// Loads one folder page through the client. Thin I/O wrapper; the client

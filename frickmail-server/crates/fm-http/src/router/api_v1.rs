@@ -2116,8 +2116,14 @@ async fn search(
     }
 }
 
-/// Merged cross-account inbox over indexed INBOX messages, mirroring
-/// legacy `FrickmailUnifiedInbox`. Read-only.
+/// Bound for a single live unified-inbox IMAP header fetch, mirroring the
+/// legacy dispatcher's per-account bound.
+const UNIFIED_INBOX_FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Merged cross-account inbox, mirroring legacy `FrickmailUnifiedInbox`:
+/// live IMAP INBOX headers for every password/OAuth-backed account, falling
+/// back to the indexed snapshot when the account cannot be reached (or when
+/// the user has no live-capable accounts at all). Read-only.
 async fn unified_inbox(
     axum::extract::State(state): axum::extract::State<AppState>,
     session: fm_session::Session,
@@ -2126,7 +2132,35 @@ async fn unified_inbox(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Response {
-    let user_id = match v1_session_user_id(&session).await {
+    unified_inbox_with_fetcher(
+        &state,
+        &session,
+        query,
+        UNIFIED_INBOX_FETCH_DEADLINE,
+        &super::ProductionOAuthTokenRefresher,
+        |config, credentials, limit| async move {
+            fm_imap::fetch_unified_inbox_headers_with_credentials(config, &credentials, limit).await
+        },
+    )
+    .await
+}
+
+async fn unified_inbox_with_fetcher<F, Fut>(
+    state: &AppState,
+    session: &fm_session::Session,
+    query: Result<
+        axum::extract::Query<std::collections::HashMap<String, String>>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    fetch_deadline: std::time::Duration,
+    token_refresher: &dyn super::OAuthAccessTokenRefresher,
+    fetcher: F,
+) -> Response
+where
+    F: Fn(fm_imap::ImapConnectionConfig, fm_imap::ImapCredentials, u32) -> Fut,
+    Fut: std::future::Future<Output = fm_core::Result<Vec<fm_imap::UnifiedInboxHeader>>>,
+{
+    let user_id = match v1_session_user_id(session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
     };
@@ -2145,6 +2179,133 @@ async fn unified_inbox(
         );
     };
     let limit = search_result_limit(&params);
+
+    let accounts = match fm_user::SqlxUserRepository::unified_inbox_accounts(pool, user_id).await {
+        Ok(accounts) => accounts,
+        Err(err) => {
+            tracing::warn!(
+                "v1 unified inbox account lookup failed: {}",
+                err.public_message()
+            );
+            return v1_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Frickmail unified inbox failed",
+            );
+        }
+    };
+
+    // No live-capable account: keep the indexed snapshot behaviour.
+    if accounts.is_empty() {
+        return indexed_unified_inbox(pool, user_id, limit).await;
+    }
+
+    let credential_key = match v1_session_credential_key(session).await {
+        Ok(credential_key) => credential_key,
+        Err(response) => return response,
+    };
+
+    let mut messages = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut reached_accounts = false;
+
+    for account in accounts {
+        let account_label = if account.email.is_empty() {
+            account.id.to_string()
+        } else {
+            account.email.clone()
+        };
+        let (config, credentials) =
+            match v1_imap_connection(state, &account, &credential_key, token_refresher).await {
+                Ok(connection) => connection,
+                Err(response) => {
+                    let message = v1_response_error_message(response).await;
+                    errors.push(format!("{account_label}: {message}"));
+                    continue;
+                }
+            };
+
+        let fetched =
+            match tokio::time::timeout(fetch_deadline, fetcher(config, credentials, limit as u32))
+                .await
+            {
+                Ok(Ok(headers)) => headers,
+                Ok(Err(err)) => {
+                    errors.push(format!("{}: {}", account_label, err.public_message()));
+                    continue;
+                }
+                Err(_) => {
+                    errors.push(format!("{account_label}: timed out"));
+                    continue;
+                }
+            };
+
+        reached_accounts = true;
+        for header in fetched {
+            let is_seen = header
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("\\seen"));
+            messages.push(fm_user::UnifiedInboxMessage {
+                account_id: account.id,
+                account_email: account.email.clone(),
+                folder: "INBOX".to_string(),
+                imap_uid: header.uid as i64,
+                message_id: None,
+                subject: Some(header.subject),
+                from_display: header.from_display,
+                from_addr: None,
+                from_name: None,
+                date_ts: header.internal_date_ts,
+                snippet: None,
+                flags: header.flags,
+                is_seen,
+            });
+        }
+    }
+
+    // Every account errored: keep the indexed rows but surface the errors so
+    // the UI never shows a misleading bare empty list.
+    if !reached_accounts {
+        let indexed =
+            match fm_user::SqlxUserRepository::unified_inbox_messages(pool, user_id, limit).await {
+                Ok(messages) => messages,
+                Err(err) => {
+                    tracing::warn!(
+                        "v1 unified inbox indexed fallback failed: {}",
+                        err.public_message()
+                    );
+                    Vec::new()
+                }
+            };
+        return (
+            StatusCode::OK,
+            Json(ApiV1Envelope::ok(json!({
+                "messages": indexed,
+                "source": "indexed",
+                "errors": errors,
+            }))),
+        )
+            .into_response();
+    }
+
+    // Merge across accounts, newest-first, undated sinking to the end.
+    messages.sort_by_key(|b| std::cmp::Reverse(b.date_ts));
+    messages.truncate(limit as usize);
+
+    (
+        StatusCode::OK,
+        Json(ApiV1Envelope::ok(json!({
+            "messages": messages,
+            "errors": errors,
+        }))),
+    )
+        .into_response()
+}
+
+/// Serves the indexed message-index snapshot (the previous unified-inbox
+/// behaviour).
+async fn indexed_unified_inbox(pool: &sqlx::AnyPool, user_id: i64, limit: i64) -> Response {
     match fm_user::SqlxUserRepository::unified_inbox_messages(pool, user_id, limit).await {
         Ok(messages) => (
             StatusCode::OK,
@@ -2159,6 +2320,24 @@ async fn unified_inbox(
                 "Frickmail unified inbox failed",
             )
         }
+    }
+}
+
+/// Extracts the client-facing `error.message` of a v1 error response, so a
+/// per-account connection failure can be reported in the `errors` array
+/// without leaking anything beyond the v1 contract text.
+async fn v1_response_error_message(response: Response) -> String {
+    match axum::body::to_bytes(response.into_body(), 64 * 1024).await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|body| {
+                body.get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "account connection failed".to_string()),
+        Err(_) => "account connection failed".to_string(),
     }
 }
 
@@ -11121,6 +11300,229 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["folder"], "INBOX");
         assert_eq!(messages[0]["subject"], "Invoice");
+    }
+
+    /// Seeds a password-backed account that can actually be decrypted with
+    /// the session credential key derived from `correct-horse`.
+    async fn seed_live_unified_inbox_account(
+        pool: &sqlx::AnyPool,
+        account_id: i64,
+        user_id: i64,
+        label: &str,
+        imap_host: &str,
+    ) {
+        let credential_key =
+            fm_user::derive_credential_key("correct-horse", &[9_u8; fm_user::KDF_SALT_BYTES])
+                .unwrap();
+        seed_mail_account(pool, account_id, user_id, label).await;
+        sqlx::query(
+            "UPDATE frickmail_mail_accounts
+             SET imap_host = ?, encrypted_password = ?
+             WHERE id = ?",
+        )
+        .bind(imap_host)
+        .bind(fm_user::encrypt_account_secret("imap-secret", &credential_key).unwrap())
+        .bind(account_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Builds the pool + session for the live unified-inbox tests: one user
+    /// with two password-backed accounts (distinct IMAP hosts) plus the
+    /// indexed snapshot rows, so the fallback branch stays observable.
+    async fn live_unified_inbox_state() -> (AppState, fm_session::Session) {
+        let pool = login_db_pool().await;
+        seed_login_user(&pool, 1501, "v1search", "correct-horse", None).await;
+        seed_live_unified_inbox_account(&pool, 1700, 1501, "Work", "imap.work.example").await;
+        seed_live_unified_inbox_account(&pool, 1701, 1501, "Personal", "imap.personal.example")
+            .await;
+        seed_search_index(&pool).await;
+        // One indexed INBOX row owned by a live-capable account, so the
+        // all-accounts-failed fallback has something to return.
+        sqlx::query(
+            "INSERT INTO frickmail_message_index
+                (id, user_id, account_id, folder, imap_uid, message_id, subject,
+                 from_addr, from_name, date_ts, snippet)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(9_i64)
+        .bind(1501_i64)
+        .bind(1700_i64)
+        .bind("INBOX")
+        .bind(40_i64)
+        .bind("indexed-fallback")
+        .bind("Indexed fallback")
+        .bind("[EMAIL]")
+        .bind("Billing")
+        .bind("2026-06-02 10:00:00")
+        .bind("Indexed copy")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = AppState::with_db_pool(test_api_config(), Some(pool));
+        let session = authed_v1_session(1501, "v1search").await;
+        (state, session)
+    }
+
+    fn unified_inbox_header(
+        uid: u32,
+        subject: &str,
+        from_display: &str,
+        date_ts: i64,
+        seen: bool,
+    ) -> fm_imap::UnifiedInboxHeader {
+        fm_imap::UnifiedInboxHeader {
+            uid,
+            subject: subject.to_string(),
+            from_display: from_display.to_string(),
+            flags: if seen {
+                vec!["\\Seen".to_string()]
+            } else {
+                Vec::new()
+            },
+            internal_date_ts: date_ts,
+        }
+    }
+
+    fn unified_inbox_query(
+        limit: Option<i64>,
+    ) -> Result<
+        axum::extract::Query<std::collections::HashMap<String, String>>,
+        axum::extract::rejection::QueryRejection,
+    > {
+        let mut params = std::collections::HashMap::new();
+        if let Some(limit) = limit {
+            params.insert("limit".to_string(), limit.to_string());
+        }
+        Ok(axum::extract::Query(params))
+    }
+
+    #[tokio::test]
+    async fn v1_unified_inbox_merges_live_accounts_newest_first() {
+        let (state, session) = live_unified_inbox_state().await;
+
+        let response = super::unified_inbox_with_fetcher(
+            &state,
+            &session,
+            unified_inbox_query(Some(2)),
+            std::time::Duration::from_secs(5),
+            &StubV1OAuthTokenRefresher { token: None },
+            |config, credentials, limit| async move {
+                assert_eq!(limit, 2);
+                assert!(matches!(credentials, fm_imap::ImapCredentials::Password(_)));
+                if config.login.contains("work") {
+                    Ok(vec![
+                        unified_inbox_header(11, "Work newest", "Carole", 1_800_000_000, false),
+                        unified_inbox_header(10, "Work older", "Work", 1_700_000_000, true),
+                    ])
+                } else {
+                    Ok(vec![unified_inbox_header(
+                        5,
+                        "Personal",
+                        "Ann",
+                        1_750_000_000,
+                        true,
+                    )])
+                }
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["version"], "v1");
+        assert_eq!(
+            body["data"]["errors"].as_array().unwrap().len(),
+            0,
+            "unexpected live errors: {body:?}"
+        );
+        let messages = body["data"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2, "limit truncation: {body:?}");
+        // Newest-first across accounts, truncated to `limit`.
+        assert_eq!(messages[0]["account_id"], 1700);
+        assert_eq!(messages[0]["subject"], "Work newest");
+        assert_eq!(messages[0]["from"], "Carole");
+        assert_eq!(messages[0]["folder"], "INBOX");
+        assert_eq!(messages[0]["uid"], 11);
+        assert_eq!(messages[0]["is_seen"], false);
+        assert_eq!(messages[1]["account_id"], 1701);
+        assert_eq!(messages[1]["subject"], "Personal");
+        assert_eq!(messages[1]["is_seen"], true);
+        let emails: Vec<&str> = messages
+            .iter()
+            .map(|message| message["account_email"].as_str().unwrap())
+            .collect();
+        assert!(emails.contains(&"work@example.com"));
+        assert!(emails.contains(&"personal@example.com"));
+    }
+
+    #[tokio::test]
+    async fn v1_unified_inbox_reports_per_account_failures() {
+        let (state, session) = live_unified_inbox_state().await;
+
+        let response = super::unified_inbox_with_fetcher(
+            &state,
+            &session,
+            unified_inbox_query(None),
+            std::time::Duration::from_secs(5),
+            &StubV1OAuthTokenRefresher { token: None },
+            |config, _credentials, _limit| async move {
+                if config.login.contains("work") {
+                    Err(fm_core::FrickmailError::Upstream(
+                        "imap login rejected".to_string(),
+                    ))
+                } else {
+                    Ok(vec![unified_inbox_header(
+                        5,
+                        "Personal",
+                        "Ann",
+                        1_750_000_000,
+                        true,
+                    )])
+                }
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        let errors = body["data"]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "unexpected errors: {body:?}");
+        assert!(errors[0].as_str().unwrap().contains("work@example.com"));
+        assert!(errors[0].as_str().unwrap().contains("imap login rejected"));
+        let messages = body["data"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["account_id"], 1701);
+        assert_eq!(messages[0]["subject"], "Personal");
+    }
+
+    #[tokio::test]
+    async fn v1_unified_inbox_falls_back_to_indexed_rows_when_every_account_fails() {
+        let (state, session) = live_unified_inbox_state().await;
+
+        let response = super::unified_inbox_with_fetcher(
+            &state,
+            &session,
+            unified_inbox_query(None),
+            std::time::Duration::from_secs(5),
+            &StubV1OAuthTokenRefresher { token: None },
+            |_config, _credentials, _limit| async move {
+                Err(fm_core::FrickmailError::Upstream(
+                    "imap unreachable".to_string(),
+                ))
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["version"], "v1");
+        assert_eq!(body["data"]["source"], "indexed");
+        let errors = body["data"]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2, "one error per account: {body:?}");
+        // The indexed snapshot rows still ship, so the page is never blank.
+        let messages = body["data"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["folder"], "INBOX");
+        assert_eq!(messages[0]["subject"], "Indexed fallback");
     }
 
     async fn seed_smime_cert_tables(pool: &sqlx::AnyPool) {

@@ -116,6 +116,27 @@ describe('renderUnifiedInbox', () => {
 		assert.ok(renderUnifiedInbox(null).includes('data-fm="empty"'));
 	});
 
+	it('does not call an unavailable inbox empty', () => {
+		const html = renderUnifiedInbox({ messages: [], source: 'indexed', errors: ['Work: IMAP unavailable'] });
+		assert.match(html, /Couldn&#39;t refresh the unified inbox/);
+		assert.match(html, /Work: IMAP unavailable/);
+		assert.doesNotMatch(html, /Unified inbox is empty/);
+	});
+
+	it('labels stale indexed rows when live refresh fails', () => {
+		const html = renderUnifiedInbox({ messages: [{ uid: 3, subject: 'Cached row' }], source: 'indexed', errors: ['Work: unavailable'] });
+		assert.match(html, /Showing previously indexed messages/);
+		assert.match(html, /Cached row/);
+	});
+
+	it('shows live results and an escaped warning when some accounts fail', () => {
+		const html = renderUnifiedInbox({ messages: [{ uid: 3, subject: 'Live row' }], source: 'live', errors: ['<b>Work</b>: unavailable'] });
+		assert.match(html, /Some accounts couldn&#39;t be refreshed/);
+		assert.match(html, /&lt;b&gt;Work&lt;\/b&gt;/);
+		assert.doesNotMatch(html, /<b>Work<\/b>/);
+		assert.match(html, /Live row/);
+	});
+
 	it('renders every message exactly once', () => {
 		const html = renderUnifiedInbox({
 			messages: [{ account_id: 1, uid: 1 }, { account_id: 1, uid: 2 }]

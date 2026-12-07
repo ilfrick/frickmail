@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>Frickmail</title>
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../manifest.json">
 <link rel="stylesheet" href="./css/app.css">
 </head>
 <body>
@@ -126,7 +129,16 @@ import {
 	renderMonthGrid,
 	saveEvent
 } from './js/calendar.js';
-import { collectPreferencesPatch, loadPreferences, renderPreferencesForm, savePreferences } from './js/settings.js';
+import {
+	collectPreferencesPatch,
+	collectThreePanePatch,
+	loadPreferences,
+	renderPreferencesForm,
+	renderThreePaneSettings,
+	savePreferences,
+	withoutLayoutPreferences
+} from './js/settings.js';
+import { renderThreePane, threePaneLayout } from './js/threepane.js';
 import {
 	addIdentity,
 	collectIdentityPayload,
@@ -143,7 +155,7 @@ const root = document.getElementById('app');
 function nav(active) {
 	const current = (name) => (active === name ? ' aria-current="page"' : '');
 	return '<nav data-fm="nav">'
-		+ '<span data-fm="nav-brand"><span data-fm="brand-mark">F</span>Frickmail</span>'
+		+ '<span data-fm="nav-brand"><img data-fm="brand-mark" src="../images/snappymail-logo.png" alt="" width="24" height="24">Frickmail</span>'
 		+ '<button type="button" data-fm="nav-inbox"' + current('inbox') + '>Inbox</button>'
 		+ '<button type="button" data-fm="nav-unified"' + current('unified') + '>Unified</button>'
 		+ '<button type="button" data-fm="nav-search"' + current('search') + '>Search</button>'
@@ -893,8 +905,15 @@ async function renderSettingsPanel(section) {
 	}
 	if (section === 'general') {
 		const data = await loadPreferences(api);
-		return '<h2 data-fm="subtitle">Preferences</h2>'
-			+ renderPreferencesForm(data.preferences)
+		const preferences = data && data.preferences ? data.preferences : {};
+		// The three panel toggles own their keys, so the generic editor gets
+		// the rest of the blob and each preference has exactly one control.
+		const rest = withoutLayoutPreferences(preferences);
+		return '<h2 data-fm="subtitle">Layout</h2>'
+			+ '<p>Choose which panels the mail screen shows.</p>'
+			+ renderThreePaneSettings(preferences)
+			+ '<h2 data-fm="subtitle">Preferences</h2>'
+			+ renderPreferencesForm(rest)
 			+ '<p data-fm="status"></p>';
 	}
 	if (section === 'accounts') {
@@ -983,6 +1002,7 @@ async function wireSettingsPanel(section) {
 	}
 	if (section === 'general') {
 		wireSettingsForm();
+		wireThreePaneForm();
 		return;
 	}
 	if (section === 'accounts') {
@@ -1162,6 +1182,27 @@ function wireSettingsForm() {
 	const form = root.querySelector('[data-fm="prefs"]');
 	if (form) {
 		form.addEventListener('submit', onSettingsSubmit);
+	}
+}
+
+/// Wires the panel-visibility form. Saving only ever sends the three known
+/// layout keys, and every other field of the block is untouched because the
+/// server merges the patch into the stored settings.
+function wireThreePaneForm() {
+	const form = root.querySelector('[data-fm="layout-form"]');
+	if (form) {
+		form.addEventListener('submit', onThreePaneSubmit);
+	}
+}
+
+async function onThreePaneSubmit(event) {
+	event.preventDefault();
+	try {
+		await savePreferences(api, collectThreePanePatch(root));
+		await showSettings('general');
+		showSettingsStatus('Saved.');
+	} catch (error) {
+		showSettingsStatus(error && error.message ? error.message : 'Save failed.');
 	}
 }
 
@@ -1482,33 +1523,280 @@ async function onAccountSubmit(event) {
 	}
 }
 
-async function showMailbox(folder) {
+/// The default mail screen: folders on the left, the message list in the
+/// middle, the reading pane on the right. `options` carries what the current
+/// view already knows — `{folders, preferences, accountId, uid, message,
+/// allowRemote}` — so clicking a folder reloads only the list and clicking a
+/// message reloads only the reading pane instead of rebuilding the screen from
+/// the network every time. Both clicks stay here (no navigation): the URL does
+/// not change, so `showMessage` remains the deep-link screen.
+async function showMailbox(folder, options) {
 	const current = typeof folder === 'string' && folder ? folder : 'INBOX';
+	const known = options && typeof options === 'object' ? options : {};
 	try {
-		const folders = await loadFolders(api);
-		const data = await loadMailbox(api, current, { limit: 25 });
+		const folders = known.folders || await loadFolders(api);
+		const preferences = known.preferences || await loadMailboxPreferences();
+		const data = known.list || await loadMailbox(api, current, { limit: 25 });
 		const folderData = (folders.folders || []).find(
 			(item) => item && item.full_name === current
 		) || {};
-		root.innerHTML = nav('inbox')
-			+ renderFolderToolbar({ folder: current, folders, folderData })
-			+ renderFolderList(folders, current)
-			+ renderMailbox(data);
-		wireNav();
+		const layout = threePaneLayout(preferences);
+		// A message only makes sense in the folder it was loaded from, and only
+		// when the reading pane is actually on screen.
+		const sameFolder = typeof known.folder === 'string' && known.folder === current;
+		const openUid = sameFolder && layout.preview ? known.uid : undefined;
+		const openMessage = sameFolder && layout.preview ? known.message : null;
+
+		renderMailboxScreen({
+			folder: current,
+			folders,
+			list: data,
+			preferences,
+			folderData,
+			uid: openUid,
+			message: openMessage || null,
+			accountId: known.accountId,
+			allowRemote: openUid
+				? remoteImageChoice.get(current + ':' + openUid) === true
+				: false
+		});
+	} catch (error) {
+		void renderSinglePaneMailbox(current);
+	}
+}
+
+/// Reads the layout preferences for the mail screen. A preferences read is
+/// never allowed to break the mailbox: a failure falls back to the default
+/// (every panel visible) instead of an empty screen.
+async function loadMailboxPreferences() {
+	try {
+		const data = await loadPreferences(api);
+		return data && data.preferences && typeof data.preferences === 'object'
+			? data.preferences
+			: {};
+	} catch (error) {
+		void error;
+		return {};
+	}
+}
+
+/// Paints the three-pane screen and wires it. `context` is the resolved
+/// `{folder, folders, list, preferences, folderData, uid, message, accountId,
+/// allowRemote}` of one render. Falls back to the single-pane list when the
+/// three-pane builder throws, so a layout bug degrades instead of blanking
+/// the page. Throws only when the fallback fails too.
+function renderMailboxScreen(context) {
+	let markup;
+	try {
+		markup = nav('inbox')
+			+ renderThreePane({
+				folder: context.folder,
+				folders: context.folders,
+				list: context.list,
+				message: context.message,
+				uid: context.uid,
+				accountId: context.accountId,
+				allowRemote: context.allowRemote,
+				preferences: context.preferences
+			});
+	} catch (error) {
+		void error;
+		void renderSinglePaneMailbox(context.folder);
+		return;
+	}
+	root.innerHTML = markup;
+	wireNav();
+	wireThreePane(context);
+}
+
+/// Wires one painted three-pane screen. Clicks read the data the screen was
+/// built from, so navigating means re-rendering with one more field filled in
+/// rather than re-fetching everything.
+function wireThreePane(context) {
+	const folders = context.folders || { folders: [] };
+	const preferences = context.preferences || {};
+	const wire = () => {
 		for (const item of root.querySelectorAll('[data-fm="folder"]')) {
 			item.addEventListener('click', () => {
-				showMailbox(item.getAttribute('data-name') || 'INBOX');
+				const name = item.getAttribute('data-name') || 'INBOX';
+				if (name === context.folder) {
+					return;
+				}
+				// Folder click: reload the list, clear the reading pane.
+				showMailbox(name, { folders, preferences, accountId: context.accountId });
 			});
 		}
 		for (const item of root.querySelectorAll('[data-fm="message"]')) {
 			item.addEventListener('click', () => {
-				showMessage(current, item.getAttribute('data-uid'));
+				const uid = Number(item.getAttribute('data-uid')) || 0;
+				if (!uid) {
+					return;
+				}
+				// Message click: load the body into the reading pane, in place.
+				openInPreviewPane(context, uid);
 			});
 		}
-		wireFolderActions(current);
+		wireFolderActions(context.folder);
+	};
+	wire();
+	wireReadingPaneActions(context);
+}
+
+/// Loads one message into the reading pane without leaving the mail screen.
+/// The body is fetched through the same `GET /messages/{uid}` the single-pane
+/// reader uses, so the pane shows exactly what `showMessage` would.
+async function openInPreviewPane(context, uid) {
+	let message = null;
+	try {
+		message = await loadMessage(api, context.folder, uid, { accountId: context.accountId });
 	} catch (error) {
-		root.innerHTML = '<p>Cannot load the mailbox.</p>';
+		actionStatus(actionErrorMessage(error, 'Cannot load the message.'));
+		return;
 	}
+	const next = {
+		...context,
+		uid,
+		message,
+		allowRemote: remoteImageChoice.get(context.folder + ':' + uid) === true
+	};
+	try {
+		renderMailboxScreen(next);
+	} catch (error) {
+		actionStatus(actionErrorMessage(error, 'Cannot render the message.'));
+	}
+}
+
+/// Wires the reading-pane toolbar for the in-place screen. Re-renders the
+/// pane in place after a flag change or a copy, and falls back to reloading
+/// the list (which is also how `back` works) once the message has left the
+/// folder. A message-screen-only action is a no-op here.
+function wireReadingPaneActions(context) {
+	const uids = [Number(context.uid) || 0];
+	const folders = context.folders || { folders: [] };
+	const reload = () => showMailbox(context.folder, {
+		folders,
+		preferences: context.preferences,
+		accountId: context.accountId,
+		list: undefined
+	});
+	const reopen = async () => {
+		await openInPreviewPane(context, context.uid);
+	};
+	for (const button of root.querySelectorAll('[data-fm="pane"] [data-fm="toolbar"] [data-fm="action"]')) {
+		button.addEventListener('click', async () => {
+			const action = button.getAttribute('data-action');
+			try {
+				if (action === 'reply' || action === 'reply-all' || action === 'forward') {
+					await showCompose(buildActionSeed(context.message, action));
+					return;
+				}
+				if (action === 'flag') {
+					const starred = ((context.message && context.message.flags) || [])
+						.indexOf('\\flagged') !== -1;
+					await setMessageFlag(api, {
+						folder: context.folder,
+						uids,
+						flag: 'flagged',
+						set: !starred
+					});
+					await reopen();
+					return;
+				}
+				if (action === 'unread') {
+					await setMessageFlag(api, {
+						folder: context.folder,
+						uids,
+						flag: 'seen',
+						set: false
+					});
+					await reload();
+					return;
+				}
+				if (action === 'move' || action === 'copy') {
+					const select = root.querySelector('[data-fm="target"]');
+					const toFolder = select ? select.value : '';
+					if (!toFolder) {
+						actionStatus('Pick a destination folder first.');
+						return;
+					}
+					const payload = { folder: context.folder, uids, to_folder: toFolder };
+					if (action === 'move') {
+						await moveMessages(api, payload);
+						await reload();
+					} else {
+						await copyMessages(api, payload);
+						await reopen();
+					}
+					return;
+				}
+				if (action === 'archive' || action === 'spam') {
+					const wanted = action === 'archive' ? ['archive', 'archives'] : ['junk', 'spam'];
+					const destination = findSpecialFolder(folders, wanted);
+					if (!destination) {
+						actionStatus('No matching folder on this account.');
+						return;
+					}
+					await moveMessages(api, { folder: context.folder, uids, to_folder: destination });
+					await reload();
+					return;
+				}
+				if (action === 'delete') {
+					if (!window.confirm('Delete this message?')) {
+						return;
+					}
+					await deleteMessages(api, { folder: context.folder, uids });
+					await reload();
+				}
+			} catch (error) {
+				actionStatus(actionErrorMessage(error, 'Action failed.'));
+			}
+		});
+	}
+	const showImages = root.querySelector('[data-fm="pane"] [data-fm="show-images"]');
+	if (showImages && context.uid) {
+		showImages.addEventListener('click', () => {
+			remoteImageChoice.set(context.folder + ':' + context.uid, true);
+			void openInPreviewPane(context, context.uid);
+		});
+	}
+}
+
+/// The pre-three-pane single-column mailbox. Kept as the degradation path: a
+/// folders read that fails, or a three-pane build that throws, still leaves a
+/// usable list instead of a blank page.
+async function renderSinglePaneMailbox(folder) {
+	const current = typeof folder === 'string' && folder ? folder : 'INBOX';
+	let folders = { folders: [] };
+	let data = { messages: [] };
+	try {
+		folders = await loadFolders(api);
+	} catch (error) {
+		void error;
+	}
+	try {
+		data = await loadMailbox(api, current, { limit: 25 });
+	} catch (error) {
+		void error;
+	}
+	const folderData = (folders.folders || []).find(
+		(item) => item && item.full_name === current
+	) || {};
+	root.innerHTML = nav('inbox')
+		+ renderFolderToolbar({ folder: current, folders, folderData })
+		+ renderFolderList(folders, current)
+		+ renderMailbox(data);
+	wireNav();
+	for (const item of root.querySelectorAll('[data-fm="folder"]')) {
+		item.addEventListener('click', () => {
+			showMailbox(item.getAttribute('data-name') || 'INBOX');
+		});
+	}
+	for (const item of root.querySelectorAll('[data-fm="message"]')) {
+		item.addEventListener('click', () => {
+			showMessage(current, item.getAttribute('data-uid'));
+		});
+	}
+	wireFolderActions(current);
 }
 
 /// Reports the outcome of a folder-level action in the toolbar, so a failed
