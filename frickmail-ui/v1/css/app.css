@@ -764,8 +764,8 @@ body.fm-app #app > [data-fm="nav"] {
 	color: var(--fm-text);
 }
 
-/* The brand mark is the original SnappyMail envelope logo (`static/images/
-   snappymail-logo.png`), not a drawn tile: it is an <img>, so it carries no
+/* The brand mark uses the original envelope asset rather than a drawn tile.
+   It is an <img>, so it carries no
    background/font styling of its own. That asset is a monochrome black
    envelope on transparency, so on the dark chrome (the default palette) it
    has to be inverted to stay legible; the light theme uses it as-is. */
