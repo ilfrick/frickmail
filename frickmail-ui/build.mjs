@@ -162,7 +162,9 @@ const indexHtml = `<!doctype html>
 <html lang="en" class="rl-started-trigger">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Frickmail</title>
 <style id="app-boot-css">${bootCss}</style>
-<link rel="manifest" href="/static/manifest.json"><link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/static/apple-touch-icon.png?v=16f58f8a9c0e" type="image/png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=16f58f8a9c0e">
+<link rel="manifest" href="/static/manifest.json?v=16f58f8a9c0e">
 <link rel="stylesheet" href="/static/css/app.min.css"><link rel="stylesheet" href="/static/frickmail-theme.css">
 <style id="app-theme-style" data-name="Default"></style></head>
 <body id="rl-app" data-admin="0" spellcheck="false">
@@ -191,6 +193,12 @@ await writeFile(
 await writeFile(appPath, `${await readFile(appPath, 'utf8')}\n${plugins}`);
 
 await writeFile(path.join(outputRoot, 'legacy.html'), indexHtml);
+
+// The single canonical brand icon, byte-identical to
+// `frickmail-ui/apple-touch-icon.png`, is served at /static/apple-touch-icon.png
+// for the page head, the PWA manifest and the legacy plugin chrome.
+await cp(path.join(root, 'frickmail-ui/apple-touch-icon.png'),
+  path.join(outputRoot, 'apple-touch-icon.png'));
 
 // The Phase 9 v1 app is the main UI: its screens are Rust-native and it talks
 // to `/api/frickmail/v1` directly, so `root_get` serving `index.html` now

@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>Frickmail</title>
-<link rel="icon" href="../favicon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="../apple-touch-icon.png">
-<link rel="manifest" href="../manifest.json">
+<link rel="icon" href="/static/apple-touch-icon.png?v=16f58f8a9c0e" type="image/png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=16f58f8a9c0e">
+<link rel="manifest" href="/static/manifest.json?v=16f58f8a9c0e">
 <link rel="stylesheet" href="./css/app.css">
 </head>
 <body>
@@ -155,7 +155,7 @@ const root = document.getElementById('app');
 function nav(active) {
 	const current = (name) => (active === name ? ' aria-current="page"' : '');
 	return '<nav data-fm="nav">'
-		+ '<span data-fm="nav-brand"><img data-fm="brand-mark" src="../images/snappymail-logo.png" alt="" width="24" height="24">Frickmail</span>'
+		+ '<span data-fm="nav-brand"><img data-fm="brand-mark" src="/static/apple-touch-icon.png?v=16f58f8a9c0e" alt="" width="24" height="24">Frickmail</span>'
 		+ '<button type="button" data-fm="nav-inbox"' + current('inbox') + '>Inbox</button>'
 		+ '<button type="button" data-fm="nav-unified"' + current('unified') + '>Unified</button>'
 		+ '<button type="button" data-fm="nav-search"' + current('search') + '>Search</button>'

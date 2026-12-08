@@ -764,21 +764,13 @@ body.fm-app #app > [data-fm="nav"] {
 	color: var(--fm-text);
 }
 
-/* The brand mark uses the original envelope asset rather than a drawn tile.
-   It is an <img>, so it carries no
-   background/font styling of its own. That asset is a monochrome black
-   envelope on transparency, so on the dark chrome (the default palette) it
-   has to be inverted to stay legible; the light theme uses it as-is. */
+/* The brand mark is the canonical app icon (`apple-touch-icon.png`):
+   the original color PNG, used as-is at 24px with no theme filter. */
 #app [data-fm="nav-brand"] [data-fm="brand-mark"] {
 	width: 1.5rem;
 	height: 1.5rem;
 	flex-shrink: 0;
 	object-fit: contain;
-	filter: invert(1);
-}
-
-html[data-fm-theme="light"] #app [data-fm="nav-brand"] [data-fm="brand-mark"] {
-	filter: none;
 }
 
 #app [data-fm="nav-spacer"] {

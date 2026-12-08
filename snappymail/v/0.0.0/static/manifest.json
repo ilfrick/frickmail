@@ -5,19 +5,13 @@
 	"display": "standalone",
 	"background_color": "white",
 	"theme_color": "#4a90e2",
-	"icons": [{
-		"src": "apple-touch-icon.png",
-		"sizes": "64x64",
-		"type": "image/png"
-	}, {
-		"src": "android-icon.png",
-		"sizes": "192x192",
-		"type": "image/png"
-	}, {
-		"src": "logo-512.png",
-		"sizes": "512x512",
-		"type": "image/png",
-		"purpose": "any maskable"
-	}],
+	"icons": [
+		{
+			"src": "apple-touch-icon.png?v=16f58f8a9c0e",
+			"sizes": "512x512",
+			"type": "image/png",
+			"purpose": "any"
+		}
+	],
 	"start_url": "../../../../"
 }
