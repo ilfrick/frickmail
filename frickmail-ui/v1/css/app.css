@@ -1544,3 +1544,32 @@ body.fm-app #app > [data-fm="settings-layout"] {
 		white-space: nowrap;
 	}
 }
+
+
+/* Unified keeps its list mounted while switching between account-scoped messages. */
+body.fm-app #app > [data-unified][hidden],
+#app [data-fm="unified-reader"][hidden] { display: none; }
+#app [data-fm="unified-reader"] { min-height: 0; overflow: auto; padding: 1rem; }
+#app ul[data-fm="unified"] { list-style: none; margin: 0; padding: 0; }
+#app [data-fm="unified-open"] {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+	grid-template-areas: 'sender sender date' 'subject subject subject' 'account account account';
+	gap: .2rem .55rem;
+	text-align: left;
+	width: 100%;
+	margin: 0;
+	padding: .55rem .65rem;
+	border-bottom: 1px solid var(--fm-border);
+}
+#app [data-fm="unified-open"] [data-fm] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#app [data-fm="unified-open"] [data-fm="sender"] { grid-area: sender; }
+#app [data-fm="unified-open"] [data-fm="subject"] { grid-area: subject; }
+#app [data-fm="unified-open"] [data-fm="badge"] { grid-area: account; font-size: .75rem; color: var(--fm-muted); }
+#app [data-fm="unified-open"] [data-fm="date"] { grid-area: date; font-size: .75rem; color: var(--fm-muted); }
+#app [data-fm="unified"][data-unseen] [data-fm="subject"] { font-weight: 700; }
+#app [data-fm="unified-open"][aria-current="true"] { background: var(--fm-selected); }
+#app [data-fm="unified-open"]:focus-visible { outline: 2px solid var(--fm-accent); outline-offset: -2px; }
+#app [data-fm="unified-warning"] { margin: .65rem; padding: .65rem; border-inline-start: 3px solid var(--fm-yellow); }
+#app [data-fm="unified-warning"] p { margin: 0; }
+#app [data-fm="unified-warning"] ul { margin-block-end: 0; }

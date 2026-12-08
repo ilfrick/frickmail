@@ -44,15 +44,21 @@ export function formatTimestamp(timestamp) {
 /// Renders one message row. `selected` is the uid currently open in the
 /// reading pane (three-pane layout), so the row can be marked as current the
 /// same way `renderFolderRow` marks the current folder. Pure.
-export function renderMessageRow(message, selected) {
+/// For unified inbox messages, includes `data-account` for account-scoped loading.
+/// If `selectedAccount` is provided, selection requires both uid and account_id to match.
+export function renderMessageRow(message, selected, selectedAccount) {
 	const uid = Number(message && message.uid) || 0;
-	const isSelected = uid !== 0 && Number(selected) === uid;
+	const accountId = message && message.account_id ? Number(message.account_id) : 0;
+	const isSelected = uid !== 0 && Number(selected) === uid
+		&& (selectedAccount === undefined || selectedAccount === null || accountId === Number(selectedAccount));
 	const subject = escapeHtml(message && message.subject ? message.subject : '(no subject)');
 	const from = escapeHtml(message && message.from ? message.from : '');
 	const date = escapeHtml(formatTimestamp(message && message.date_timestamp));
 	const unread = message && message.flags && message.flags.indexOf('\\seen') === -1;
+	const accountAttr = accountId ? ' data-account="' + accountId + '"' : '';
 	return (
 		'<li data-fm="message" data-uid="' + uid + '"'
+		+ accountAttr
 		+ (unread ? ' data-unseen="1"' : '')
 		+ (isSelected ? ' data-selected="1"' : '')
 		+ '>'
@@ -66,13 +72,14 @@ export function renderMessageRow(message, selected) {
 /// Renders the mailbox list for a `GET /messages` data payload. `selected`
 /// marks the message open in the reading pane; omit it for the single-pane
 /// list, where no message is current. Pure.
-export function renderMailbox(data, selected) {
+/// If `selectedAccount` is provided, selection requires both uid and account_id to match.
+export function renderMailbox(data, selected, selectedAccount) {
 	const messages = data && Array.isArray(data.messages) ? data.messages : [];
 	if (!messages.length) {
 		return '<p data-fm="empty">No messages in this folder.</p>';
 	}
 	return '<ul data-fm="list">'
-		+ messages.map((message) => renderMessageRow(message, selected)).join('')
+		+ messages.map((message) => renderMessageRow(message, selected, selectedAccount)).join('')
 		+ '</ul>';
 }
 

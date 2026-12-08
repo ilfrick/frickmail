@@ -5,7 +5,7 @@
 // the shared `escapeHtml`; every string the server returns is untrusted
 // index data. All pure helpers are unit-tested.
 
-import { escapeHtml } from './mailbox.js';
+import { escapeHtml, formatTimestamp } from './mailbox.js';
 
 /// Renders the search form with the current query. Pure.
 export function renderSearchForm(query) {
@@ -23,8 +23,8 @@ export function senderDisplay(entry) {
 	if (entry && entry.from_addr) {
 		return String(entry.from_addr);
 	}
-	if (entry && entry.from) {
-		return String(entry.from);
+	for (const value of [entry?.from_display, entry?.from]) {
+		if (typeof value === 'string' && value.trim()) return value.trim();
 	}
 	return '(unknown sender)';
 }
@@ -56,7 +56,7 @@ export function renderSearchResults(data) {
 	return '<ul data-fm="results">' + results.map(renderSearchRow).join('') + '</ul>';
 }
 
-/// Renders one unified-inbox row, with the account badge and seen state.
+/// Renders one unified-inbox row, with the account badge, sender, subject, date and seen state.
 /// Pure.
 export function renderUnifiedRow(message) {
 	const subject = escapeHtml(message && message.subject ? message.subject : '(no subject)');
@@ -65,14 +65,31 @@ export function renderUnifiedRow(message) {
 	const seen = !!(message && message.is_seen);
 	const uid = Number(message && (message.uid || message.imap_uid)) || 0;
 	const accountId = Number(message && message.account_id) || 0;
+	const dateTs = message && message.date_ts ? Number(message.date_ts) : 0;
+	const date = escapeHtml(formatTimestamp(dateTs));
 	return (
 		'<li data-fm="unified" data-account="' + accountId + '" data-uid="' + uid + '"'
+		+ ' data-folder="' + escapeHtml(message?.folder || 'INBOX') + '"'
 		+ (seen ? '' : ' data-unseen="1"') + '>'
-		+ '<span data-fm="badge">' + account + '</span>'
+		+ '<button type="button" data-fm="unified-open"' + (!uid || !accountId ? ' disabled' : '') + '>'
+		+ '<span data-fm="badge" title="' + account + '">' + account + '</span>'
 		+ '<span data-fm="subject">' + subject + '</span>'
 		+ '<span data-fm="sender">' + sender + '</span>'
-		+ '</li>'
+		+ '<time data-fm="date">' + date + '</time>'
+		+ '</button></li>'
 	);
+}
+
+// The backend prefixes per-account errors with the account label.
+function unifiedWarning(error) {
+	const colon = error.indexOf(':');
+	const label = colon > 0 ? error.slice(0, colon).trim() + ': ' : '';
+	const detail = colon > 0 ? error.slice(colon + 1) : error;
+	if (/AUTHENTICATIONFAILED|authentication failed|invalid credentials/i.test(detail)) {
+		return label + 'The mail server rejected sign-in. Check the account connection in Settings.';
+	}
+	if (/timed? out|timeout/i.test(detail)) return label + 'The mail server did not answer in time.';
+	return label + 'The mailbox could not be refreshed.';
 }
 
 /// Renders the list for a `GET /unified-inbox` data payload. Pure.
@@ -88,7 +105,7 @@ export function renderUnifiedInbox(data) {
 				: "Couldn't refresh the unified inbox. No previously indexed messages are available.")
 			: "Some accounts couldn't be refreshed. The results may be incomplete.";
 		warning = '<section data-fm="unified-warning" role="status"><p>' + escapeHtml(summary)
-			+ '</p><ul>' + errors.map(error => '<li>' + escapeHtml(error) + '</li>').join('') + '</ul></section>';
+			+ '</p><ul>' + errors.map(error => '<li>' + escapeHtml(unifiedWarning(error)) + '</li>').join('') + '</ul></section>';
 	}
 	if (!messages.length) {
 		return warning || '<p data-fm="empty">Unified inbox is empty.</p>';

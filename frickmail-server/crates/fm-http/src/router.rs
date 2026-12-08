@@ -2273,7 +2273,7 @@ async fn native_compat_response(
             Some(native_legacy_message_copy(state, original_action, payload, session).await)
         }
         "MessageMove" => {
-            Some(native_legacy_message_move(state, original_action, payload, session).await)
+            Some(native_legacy_message_move(state, original_action, payload, session, false).await)
         }
         "MessageDelete" => {
             Some(native_legacy_message_delete(state, original_action, payload, session).await)
@@ -20387,6 +20387,7 @@ async fn native_legacy_message_move(
     original_action: &str,
     payload: &Value,
     session: &fm_session::Session,
+    strict: bool,
 ) -> Response {
     native_legacy_message_move_with_mover(
         state,
@@ -20394,7 +20395,8 @@ async fn native_legacy_message_move(
         payload,
         session,
         MESSAGE_MUTATION_DEADLINE,
-        |config, credentials, from_folder, to_folder, uid_set, options| async move {
+        |config, credentials, from_folder, to_folder, uid_set, mut options| async move {
+            options.strict = strict;
             move_messages_with_credentials(
                 config,
                 &credentials,
@@ -20568,6 +20570,7 @@ fn legacy_message_move_options(payload: &Value) -> ImapMoveOptions {
     ImapMoveOptions {
         mark_as_read: payload_i64(payload, "markAsRead") != 0,
         learning,
+        strict: false,
     }
 }
 
@@ -37377,7 +37380,8 @@ Subject: Empty body metadata\r\n\r\n"
             options,
             ImapMoveOptions {
                 mark_as_read: true,
-                learning: Some(ImapMoveLearning::Spam)
+                learning: Some(ImapMoveLearning::Spam),
+                strict: false,
             }
         );
     }

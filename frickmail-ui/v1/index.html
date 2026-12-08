@@ -46,6 +46,7 @@ import {
 	copyMessages,
 	deleteMessages,
 	findSpecialFolder,
+	messageActionDestination,
 	markFolderRead,
 	moveMessages,
 	renderFolderToolbar,
@@ -138,7 +139,7 @@ import {
 	savePreferences,
 	withoutLayoutPreferences
 } from './js/settings.js';
-import { renderThreePane, threePaneLayout } from './js/threepane.js';
+import { renderPreviewPane, renderThreePane, threePaneLayout } from './js/threepane.js';
 import {
 	addIdentity,
 	collectIdentityPayload,
@@ -367,25 +368,107 @@ async function showSearch(query) {
 }
 
 async function showUnifiedInbox() {
-	try {
-		const data = await loadUnifiedInbox(api, { limit: 50 });
-		root.innerHTML = nav('unified')
-			+ '<h1 data-fm="title">Unified inbox</h1>'
-			+ renderUnifiedInbox(data);
-		wireNav();
-		for (const row of root.querySelectorAll('[data-fm="unified"]')) {
-			row.addEventListener('click', () => showMessage(
-				'INBOX',
-				row.getAttribute('data-uid'),
-				{
-					accountId: row.getAttribute('data-account'),
-					back: showUnifiedInbox
-				}
-			));
-		}
-	} catch (error) {
-		root.innerHTML = '<p>Cannot load the unified inbox.</p>';
+	const navHtml = nav('unified');
+	root.innerHTML = navHtml + '<h1 data-fm="title">Unified inbox</h1><p role="status">Loading…</p>';
+	wireNav();
+	const loading = root.querySelector('[role="status"]');
+	const [data, folders, preferences] = await Promise.all([
+		loadUnifiedInbox(api, { limit: 50 }).catch(() => null),
+		loadFolders(api).catch(() => ({ folders: [] })),
+		loadMailboxPreferences()
+	]);
+	if (!root.contains(loading)) return;
+	const layout = threePaneLayout(preferences);
+	const listMarkup = '<div data-fm="pane-head"><strong>Unified inbox</strong></div>'
+		+ (data ? renderUnifiedInbox(data) : '<p data-fm="unified-warning" role="status">Cannot load the unified inbox.</p>');
+	root.innerHTML = navHtml + renderThreePane({ unified: true, folders, layout, listMarkup });
+	wireNav();
+	const shell = root.querySelector('[data-unified="1"]');
+	const list = shell.querySelector('[data-pane="list"]');
+	const preview = shell.querySelector('[data-pane="preview"]');
+	const standalone = document.createElement('section');
+	standalone.setAttribute('data-fm', 'unified-reader');
+	standalone.hidden = true;
+	shell.after(standalone);
+	let selection = 0;
+	let selectedButton = null;
+	const pendingActions = new Set();
+	const live = (id) => id === selection && root.contains(shell);
+	for (const item of shell.querySelectorAll('[data-fm="folder"]')) {
+		item.addEventListener('click', () => showMailbox(item.getAttribute('data-name') || 'INBOX', { folders, preferences }));
 	}
+	if (!list) return;
+	list.addEventListener('click', async (event) => {
+		const button = event.target.closest('[data-fm="unified-open"]');
+		if (!button || !list.contains(button)) return;
+		const row = button.closest('[data-fm="unified"]');
+		const accountId = Number(row.dataset.account);
+		const uid = Number(row.dataset.uid);
+		const folder = row.dataset.folder || 'INBOX';
+		const key = JSON.stringify([accountId, folder, uid]);
+		if (!Number.isSafeInteger(accountId) || accountId <= 0 || !Number.isSafeInteger(uid) || uid <= 0) return;
+		const id = ++selection;
+		selectedButton?.removeAttribute('aria-current');
+		selectedButton = button;
+		button.setAttribute('aria-current', 'true');
+		const useStandalone = !preview || matchMedia('(max-width: 64rem)').matches;
+		const target = useStandalone ? standalone : preview;
+		const backMarkup = useStandalone ? '<button type="button" data-fm="unified-back">Back to Unified inbox</button>' : '';
+		function paint(content, focusBack = false) {
+			if (!live(id)) return;
+			target.innerHTML = backMarkup + content;
+			const back = target.querySelector('[data-fm="unified-back"]');
+			if (back) {
+				back.addEventListener('click', () => {
+					++selection;
+					standalone.hidden = true;
+					standalone.replaceChildren();
+					shell.hidden = false;
+					button.focus();
+				});
+				if (focusBack) back.focus();
+			}
+		}
+		shell.hidden = useStandalone;
+		standalone.hidden = !useStandalone;
+		if (preview && useStandalone) preview.innerHTML = renderPreviewPane();
+		paint('<p role="status">Loading message…</p>', true);
+		try {
+			const [message, accountFolders] = await Promise.all([
+				loadMessage(api, folder, uid, { accountId }),
+				loadFolders(api, { accountId }).catch(() => ({ folders: [] }))
+			]);
+			if (!live(id)) return;
+			let allowRemote = false;
+			const draw = () => {
+				if (!live(id)) return;
+				paint(renderPreviewPane({ folder, uid, accountId, message, folders: accountFolders, allowRemote, unifiedActions: true }),
+					useStandalone && target.contains(document.activeElement));
+				target.querySelector('[data-fm="show-images"]')?.addEventListener('click', () => { allowRemote = true; draw(); });
+				wireUnifiedMessageActions({ target, folder, uid, message, folders: accountFolders, accountId,
+					active: () => live(id), pendingActions, key,
+					onCompose: (seed) => showCompose(seed, { accountId, accountEmail: row.querySelector('[data-fm="badge"]')?.textContent,
+						active: () => live(id), back: showUnifiedInbox }),
+					onUpdate: (action, starred) => {
+						if (action === 'flag') {
+							const flag = '\\flagged';
+							message.flags = (message.flags || []).filter(value => value.toLowerCase() !== flag);
+							if (!starred) message.flags.push(flag);
+							draw();
+						} else if (action === 'unread') {
+							row.dataset.unseen = '1';
+						} else if (action !== 'copy') {
+							return showUnifiedInbox();
+						}
+					}
+				});
+			};
+			draw();
+		} catch (error) {
+			void error;
+			paint('<p role="status">Cannot load the message.</p>', useStandalone && target.contains(document.activeElement));
+		}
+	});
 }
 
 /// Opens the S/MIME section of the Settings hub.
@@ -1224,14 +1307,13 @@ function showSettingsStatus(text) {
 	}
 }
 
-async function showCompose(seed) {
+async function showCompose(seed, options) {
 	const values = seed && typeof seed === 'object' ? seed : {};
+	const settings = options || {};
 	let identities = [];
 	try {
-		const session = await api.bootstrap();
-		const accountId = session && session.selected_account_id
-			? session.selected_account_id
-			: undefined;
+		const session = settings.accountId ? null : await api.bootstrap();
+		const accountId = settings.accountId ?? session?.selected_account_id;
 		const data = await loadComposeIdentities(api, accountId);
 		identities = data && Array.isArray(data.identities) ? data.identities : [];
 	} catch (error) {
@@ -1245,34 +1327,45 @@ async function showCompose(seed) {
 	} catch (error) {
 		void error;
 	}
+	if (settings.active && !settings.active()) return;
 	root.innerHTML = nav('compose')
+		+ (settings.accountId ? '<p data-fm="compose-account">Sending from ' + escapeHtml(settings.accountEmail || 'the message account') + '</p>' : '')
 		+ renderComposeForm(values, identities, { replyAll: !!values.cc, crypto: crypto });
 	wireNav();
 	const form = root.querySelector('[data-fm="compose"]');
 	if (form) {
-		form.addEventListener('submit', onComposeSubmit);
+		form.addEventListener('submit', (event) => onComposeSubmit(event, settings));
 	}
 	wireComposeToggle(root);
 	wirePgpComposeToggle(root);
 }
 
-async function onComposeSubmit(event) {
+async function onComposeSubmit(event, settings) {
 	event.preventDefault();
+	const form = event.currentTarget;
+	if (form.dataset.sending === '1') return;
+	form.dataset.sending = '1';
+	const send = form.querySelector('[data-fm="send"]');
+	if (send) send.disabled = true;
 	try {
 		// OpenPGP options are merged onto the send payload here rather than
 		// inside `collectComposePayload`, so compose stays independent of the
 		// keyring module.
 		const payload = Object.assign(
-			collectComposePayload(root),
-			collectPgpComposeOptions(root)
+			collectComposePayload(form),
+			collectPgpComposeOptions(form)
 		);
+		if (settings.accountId) payload.account_id = settings.accountId;
 		await sendMessage(api, payload);
-		await showMailbox('INBOX');
+		if (!root.contains(form)) return;
+		if (settings.back) await settings.back();
+		else await showMailbox('INBOX');
 	} catch (error) {
-		const status = root.querySelector('[data-fm="status"]');
-		if (status) {
-			status.textContent = error && error.message ? error.message : 'Send failed.';
-		}
+		const status = form.querySelector('[data-fm="status"]');
+		if (status) status.textContent = error && error.message ? error.message : 'Send failed.';
+	} finally {
+		form.dataset.sending = '0';
+		if (send) send.disabled = false;
 	}
 }
 
@@ -1422,6 +1515,53 @@ function wireMessageActions(folder, uid, message, folders, back, accountId) {
 				}
 			} catch (error) {
 				actionStatus(actionErrorMessage(error, 'Action failed.'));
+			}
+		});
+	}
+}
+
+
+/// Every Unified write carries the exact selected account, folder, and UID.
+function wireUnifiedMessageActions(context) {
+	const { target, folder, uid, message, folders, accountId, active, key, pendingActions, onCompose, onUpdate } = context;
+	const payload = { folder, uids: [uid], account_id: accountId };
+	const toolbar = target.querySelector('[data-fm="toolbar"]');
+	const status = toolbar.querySelector('[data-fm="status"]');
+	for (const button of toolbar.querySelectorAll('[data-fm="action"]')) {
+		button.addEventListener('click', async () => {
+			if (!active() || pendingActions.has(key)) return;
+			const action = button.dataset.action;
+			const starred = (message.flags || []).some(f => f.toLowerCase() === '\\flagged');
+			pendingActions.add(key);
+			try {
+				if (['reply', 'reply-all', 'forward'].includes(action)) {
+					await onCompose(buildActionSeed(message, action));
+					return;
+				}
+				if (action === 'flag' || action === 'unread') {
+					await setMessageFlag(api, { ...payload, flag: action === 'flag' ? 'flagged' : 'seen', set: action === 'flag' && !starred });
+				} else {
+					if (!['move', 'copy', 'archive', 'spam', 'trash'].includes(action)) return;
+					const dest = action === 'move' || action === 'copy'
+						? toolbar.querySelector('[data-fm="target"]')?.value
+						: messageActionDestination(folders, action);
+					if (!dest || dest === folder || !folders.folders?.some(item => item.full_name === dest)) {
+						status.textContent = 'Pick a destination on this account.';
+						return;
+					}
+					if (action === 'trash' && !window.confirm('Move this message to Trash?')) return;
+					await (action === 'copy' ? copyMessages : moveMessages)(api, { ...payload, to_folder: dest });
+				}
+				if (!active()) return;
+				await onUpdate(action, starred);
+				if (active()) {
+					const current = target.querySelector('[data-fm="toolbar"] [data-fm="status"]');
+					if (current) current.textContent = 'Done.';
+				}
+			} catch (error) {
+				if (active() && status.isConnected) status.textContent = actionErrorMessage(error, 'Action failed.');
+			} finally {
+				pendingActions.delete(key);
 			}
 		});
 	}

@@ -98,6 +98,8 @@ export function renderFolderPane(folders, selected) {
 
 /// The message list pane content: the folder toolbar (current folder, unread
 /// count, refresh / mark-all-read / empty) above the list itself. Pure.
+/// For unified inbox, `selectedAccount` ensures only the message matching both
+/// uid and account_id is marked as selected.
 export function renderListPane(context) {
 	const settings = context || {};
 	const folder = typeof settings.folder === 'string' && settings.folder ? settings.folder : 'INBOX';
@@ -106,7 +108,7 @@ export function renderListPane(context) {
 	const folderData = list.find((item) => item && item.full_name === folder) || {};
 	return (
 		renderFolderToolbar({ folder, folders, folderData })
-		+ renderMailbox(settings.list, settings.uid)
+		+ renderMailbox(settings.list, settings.uid, settings.accountId)
 		+ '<p data-fm="status"></p>'
 	);
 }
@@ -150,7 +152,7 @@ export function renderPreviewPane(context) {
 
 	return (
 		'<div data-fm="pane-head"><strong>Reading pane</strong></div>'
-		+ renderMessageToolbar({ folder, folders: settings.folders, message })
+		+ (settings.readOnly ? '' : renderMessageToolbar({ folder, folders: settings.folders, message, unifiedActions: settings.unifiedActions }))
 		+ renderMessageHeader(message)
 		+ imageBar
 		+ viewer
@@ -180,13 +182,13 @@ export function renderThreePane(context) {
 		panes.push(renderPane('folders', renderFolderPane(settings.folders, settings.folder)));
 	}
 	if (layout.list) {
-		panes.push(renderPane('list', renderListPane(settings)));
+		panes.push(renderPane('list', settings.listMarkup ?? renderListPane(settings)));
 	}
 	if (layout.preview) {
-		panes.push(renderPane('preview', renderPreviewPane(settings)));
+		panes.push(renderPane('preview', settings.previewMarkup ?? renderPreviewPane(settings)));
 	}
 	return (
-		'<div data-fm="threepane"'
+		'<div data-fm="threepane"' + (settings.unified ? ' data-unified="1"' : '')
 		+ ' data-pane-folders="' + flag(layout.folders) + '"'
 		+ ' data-pane-list="' + flag(layout.list) + '"'
 		+ ' data-pane-preview="' + flag(layout.preview) + '"'

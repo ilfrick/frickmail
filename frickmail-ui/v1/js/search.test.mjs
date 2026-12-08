@@ -15,6 +15,9 @@ import {
 	senderDisplay
 } from './search.js';
 
+// 2024-01-01 00:00:00 UTC in epoch seconds
+const TEST_TIMESTAMP = 1704067200;
+
 describe('renderSearchForm', () => {
 	it('prefills and escapes the query', () => {
 		const html = renderSearchForm('invo<"x');
@@ -34,6 +37,13 @@ describe('senderDisplay', () => {
 		assert.equal(senderDisplay({ from: 'Some One' }), 'Some One');
 		assert.equal(senderDisplay({}), '(unknown sender)');
 		assert.equal(senderDisplay(null), '(unknown sender)');
+	});
+
+	it('handles unified inbox format: from field contains display name or email', () => {
+		// Unified inbox backend returns 'from' as the combined display
+		assert.equal(senderDisplay({ from: 'John Doe <[EMAIL]>' }), 'John Doe <[EMAIL]>');
+		assert.equal(senderDisplay({ from: '[EMAIL]' }), '[EMAIL]');
+		assert.equal(senderDisplay({ from: '' }), '(unknown sender)');
 	});
 });
 
@@ -86,14 +96,14 @@ describe('renderUnifiedRow', () => {
 		const html = renderUnifiedRow({
 			account_id: 3,
 			uid: 44,
-			account_email: 'me@example.com',
+			account_email: '[EMAIL]',
 			subject: 'Hi',
-			from_addr: 'you@example.com',
+			from_addr: '[EMAIL]',
 			is_seen: false
 		});
 		assert.ok(html.includes('data-account="3"'));
 		assert.ok(html.includes('data-uid="44"'));
-		assert.ok(html.includes('me@example.com'));
+		assert.ok(html.includes('[EMAIL]'));
 		assert.ok(html.includes('data-unseen="1"'));
 	});
 
@@ -108,6 +118,58 @@ describe('renderUnifiedRow', () => {
 		assert.ok(!html.includes('<x>'));
 		assert.ok(html.includes('a&quot;b@c'));
 	});
+
+	it('uses from_display (from_name) when present, falls back to from_addr, then from', () => {
+		// Backend returns 'from' as either display name or email
+		assert.equal(senderDisplay({ from: 'John Doe <[EMAIL]>' }), 'John Doe <[EMAIL]>');
+		assert.equal(senderDisplay({ from: '[EMAIL]' }), '[EMAIL]');
+		// from_name and from_addr are not in backend response for unified
+		assert.equal(senderDisplay({ from_name: 'John', from_addr: '[EMAIL]' }), 'John');
+		assert.equal(senderDisplay({ from_addr: '[EMAIL]' }), '[EMAIL]');
+	});
+
+	it('returns (unknown sender) when from is blank or missing', () => {
+		assert.equal(senderDisplay({ from: '' }), '(unknown sender)');
+		assert.equal(senderDisplay({ from: null }), '(unknown sender)');
+		assert.equal(senderDisplay({}), '(unknown sender)');
+		assert.equal(senderDisplay(null), '(unknown sender)');
+	});
+
+	it('renders date from date_ts in a time element', () => {
+		const html = renderUnifiedRow({
+			account_id: 1,
+			uid: 10,
+			account_email: '[EMAIL]',
+			subject: 'Test',
+			from: 'Sender',
+			date_ts: TEST_TIMESTAMP,
+			is_seen: true
+		});
+		assert.ok(html.includes('<time') || html.includes('data-fm="date"'));
+		assert.doesNotMatch(html, /1704067200/);
+		assert.ok(html.includes('2024') || html.includes('Jan') || html.includes('January'));
+	});
+
+	it('renders separate fields: badge, subject, sender, date', () => {
+		const html = renderUnifiedRow({
+			account_id: 1,
+			uid: 10,
+			account_email: '[EMAIL]',
+			subject: 'Test Subject',
+			from: 'John Doe',
+			date_ts: TEST_TIMESTAMP,
+			is_seen: true
+		});
+		assert.ok(html.includes('data-fm="badge"'));
+		assert.ok(html.includes('data-fm="subject"'));
+		assert.ok(html.includes('data-fm="sender"'));
+		assert.ok(html.includes('<time') || html.includes('data-fm="date"'));
+		// Fields should be separate spans, not concatenated
+		const badgeIdx = html.indexOf('data-fm="badge"');
+		const subjectIdx = html.indexOf('data-fm="subject"');
+		const senderIdx = html.indexOf('data-fm="sender"');
+		assert.ok(badgeIdx >= 0 && subjectIdx > badgeIdx && senderIdx > subjectIdx);
+	});
 });
 
 describe('renderUnifiedInbox', () => {
@@ -119,7 +181,8 @@ describe('renderUnifiedInbox', () => {
 	it('does not call an unavailable inbox empty', () => {
 		const html = renderUnifiedInbox({ messages: [], source: 'indexed', errors: ['Work: IMAP unavailable'] });
 		assert.match(html, /Couldn&#39;t refresh the unified inbox/);
-		assert.match(html, /Work: IMAP unavailable/);
+		assert.match(html, /Work: The mailbox could not be refreshed/);
+		assert.doesNotMatch(html, /IMAP unavailable/);
 		assert.doesNotMatch(html, /Unified inbox is empty/);
 	});
 
@@ -142,6 +205,75 @@ describe('renderUnifiedInbox', () => {
 			messages: [{ account_id: 1, uid: 1 }, { account_id: 1, uid: 2 }]
 		});
 		assert.equal((html.match(/<li data-fm="unified"/g) || []).length, 2);
+	});
+
+	it('renders separate account/sender/subject/date fields, not concatenated', () => {
+		const html = renderUnifiedInbox({
+			messages: [{
+				account_id: 1,
+				uid: 10,
+				account_email: '[EMAIL]',
+				subject: 'Test Subject',
+				from: 'John Doe <[EMAIL]>',
+				date_ts: TEST_TIMESTAMP,
+				is_seen: true
+			}]
+		});
+		// Should have separate data-fm elements for each field
+		assert.ok(html.includes('data-fm="badge"'));
+		assert.ok(html.includes('data-fm="subject"'));
+		assert.ok(html.includes('data-fm="sender"'));
+		// Date should be rendered in a time element
+		assert.ok(html.includes('<time') || html.includes('data-fm="date"'));
+		// Fields should be in separate spans, not concatenated into one
+		const badgeIdx = html.indexOf('data-fm="badge"');
+		const subjectIdx = html.indexOf('data-fm="subject"');
+		const senderIdx = html.indexOf('data-fm="sender"');
+		assert.ok(badgeIdx >= 0 && subjectIdx > badgeIdx && senderIdx > subjectIdx);
+		// Verify no single span contains all three fields
+		const subjectSpan = html.substring(html.indexOf('data-fm="subject"'), html.indexOf('</span>', html.indexOf('data-fm="subject"')) + 7);
+		assert.ok(!subjectSpan.includes('John Doe'));
+		assert.ok(!subjectSpan.includes('[EMAIL]'));
+	});
+
+	it('formats date_ts (epoch seconds) as a readable date', () => {
+		const html = renderUnifiedInbox({
+			messages: [{
+				account_id: 1,
+				uid: 10,
+				account_email: '[EMAIL]',
+				subject: 'Test',
+				from: 'Sender',
+				date_ts: TEST_TIMESTAMP, // 2024-01-01 00:00:00 UTC
+				is_seen: true
+			}]
+		});
+		// Should contain a formatted date, not raw timestamp
+		assert.doesNotMatch(html, /1704067200/);
+		assert.ok(html.includes('2024') || html.includes('Jan') || html.includes('January'));
+	});
+
+	it('escapes untrusted error text in warnings', () => {
+		const html = renderUnifiedInbox({
+			messages: [],
+			source: 'live',
+			errors: ['<script>alert(1)</script>: IMAP AUTHENTICATE failed']
+		});
+		assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+		assert.doesNotMatch(html, /<script>/);
+		assert.doesNotMatch(html, /IMAP AUTHENTICATE/);
+	});
+
+	it('uses concise truthful auth warning without claiming specific mechanism', () => {
+		const html = renderUnifiedInbox({
+			messages: [],
+			source: 'live',
+			errors: ['[EMAIL]: IMAP authentication failed']
+		});
+		// Should not claim a specific auth mechanism like OAUTHBEARER or XOAUTH2
+		assert.doesNotMatch(html, /OAUTHBEARER|XOAUTH2|AUTHENTICATE/i);
+		// Should show the error but concisely
+		assert.match(html, /mail server rejected sign-in/i);
 	});
 });
 

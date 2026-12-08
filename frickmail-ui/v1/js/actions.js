@@ -50,6 +50,14 @@ export function findSpecialFolder(folders, names) {
 	return '';
 }
 
+/// Shared by the toolbar and the account-scoped Unified action handler.
+export function messageActionDestination(folders, action) {
+	if (action === 'archive') return findSpecialFolder(folders, ARCHIVE_NAMES);
+	if (action === 'spam') return findSpecialFolder(folders, SPAM_NAMES);
+	if (action === 'trash') return findSpecialFolder(folders, TRASH_NAMES);
+	return '';
+}
+
 /// Renders the destination `<select>` for Move/Copy: every folder except the
 /// one the message is in. Returns an empty string when there is nowhere to
 /// move to, so the caller can hide the buttons. Pure.
@@ -82,8 +90,8 @@ export function renderMessageToolbar(context) {
 	const flags = Array.isArray(message.flags) ? message.flags : [];
 	const starred = flags.indexOf('\\flagged') !== -1;
 	const targets = renderFolderTargets(settings.folders, folder);
-	const spam = findSpecialFolder(settings.folders, SPAM_NAMES);
-	const archive = findSpecialFolder(settings.folders, ARCHIVE_NAMES);
+	const spam = messageActionDestination(settings.folders, 'spam');
+	const archive = messageActionDestination(settings.folders, 'archive');
 	const parts = [
 		'<div data-fm="toolbar" role="toolbar" aria-label="Message actions">',
 		'<button type="button" data-fm="action" data-action="reply">Reply</button>',
@@ -108,8 +116,13 @@ export function renderMessageToolbar(context) {
 	if (spam !== '' && spam !== folder) {
 		parts.push('<button type="button" data-fm="action" data-action="spam">Spam</button>');
 	}
+	if (settings.unifiedActions) {
+		const trash = messageActionDestination(settings.folders, 'trash');
+		if (trash && trash !== folder) parts.push('<button type="button" data-fm="action" data-action="trash">Trash</button>');
+	} else {
+		parts.push('<button type="button" data-fm="action" data-action="delete">Delete</button>');
+	}
 	parts.push(
-		'<button type="button" data-fm="action" data-action="delete">Delete</button>',
 		'<span data-fm="status" role="status"></span>',
 		'</div>'
 	);

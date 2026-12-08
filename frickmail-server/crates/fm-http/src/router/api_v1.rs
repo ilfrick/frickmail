@@ -4999,7 +4999,7 @@ async fn message_move(
         ],
     );
     let response =
-        super::native_legacy_message_move(&state, "MessageMove", &payload, &session).await;
+        super::native_legacy_message_move(&state, "MessageMove", &payload, &session, true).await;
     match legacy_message_action_result(response).await {
         Ok(data) => {
             let mut data = data;

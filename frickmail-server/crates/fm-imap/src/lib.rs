@@ -851,6 +851,10 @@ pub enum ImapMoveLearning {
 pub struct ImapMoveOptions {
     pub mark_as_read: bool,
     pub learning: Option<ImapMoveLearning>,
+    /// When true, refuse to fall back to COPY + EXPUNGE if the server
+    /// lacks both native MOVE and UIDPLUS. This prevents unscoped EXPUNGE
+    /// which could delete messages outside the requested UID set.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -3232,6 +3236,16 @@ pub async fn move_messages_with_credentials(
 
     let mut session = login_with_credentials(config, credentials).await?;
     let capabilities = imap_rule_capabilities(&mut session).await?;
+
+    // Strict mode: refuse before selecting/mutating/copying if neither
+    // native MOVE nor UIDPLUS is available, to prevent unscoped EXPUNGE.
+    if options.strict && !capabilities.supports_move && !capabilities.supports_uidplus {
+        logout_quietly(session).await;
+        return Err(FrickmailError::Upstream(
+            "Server lacks MOVE and UIDPLUS; strict move requires one of them".to_string(),
+        ));
+    }
+
     timeout_imap("select source mailbox", session.select(from_mailbox)).await?;
     apply_legacy_move_pre_flags(&mut session, uid_set, options).await;
     let result = if capabilities.supports_move {
@@ -18443,5 +18457,108 @@ wQoDASNFZ4mrze8B\n-----END PGP MESSAGE-----"
         let error = client.read_response().await.unwrap_err();
         assert!(error.to_string().contains("literal-like status text"));
         writer.await.unwrap();
+    }
+
+    async fn assert_scoped_move(capabilities: &str, expected: &[(&str, &str)], allowed: bool) {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config =
+            super::ImapConnectionConfig::new("127.0.0.1", Some(port), Some("NONE"), "qa").unwrap();
+        let credentials = super::ImapCredentials::Password("fixture-only".into());
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"* OK fixture ready\r\n").await.unwrap();
+            let login = read_server_line(&mut socket).await;
+            assert!(login.contains(" LOGIN "), "expected LOGIN, got {login:?}");
+            let tag = login.split_whitespace().next().unwrap();
+            socket
+                .write_all(format!("{tag} OK login\r\n").as_bytes())
+                .await
+                .unwrap();
+            let cap = read_server_line(&mut socket).await;
+            let (tag, command) = cap.trim_end().split_once(' ').unwrap();
+            assert_eq!(command, "CAPABILITY");
+            socket
+                .write_all(
+                    format!("* CAPABILITY IMAP4rev1 {capabilities}\r\n{tag} OK capability\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            for &(want, before) in expected {
+                let line = read_server_line(&mut socket).await;
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                assert_eq!(command, want);
+                socket
+                    .write_all(format!("{before}{tag} OK command completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let last = read_server_line(&mut socket).await;
+            let (tag, command) = last.trim_end().split_once(' ').unwrap();
+            assert_eq!(
+                command, "LOGOUT",
+                "unexpected IMAP command after approved sequence"
+            );
+            socket
+                .write_all(format!("* BYE fixture closing\r\n{tag} OK logout\r\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let run = super::move_messages_with_credentials(
+            config,
+            &credentials,
+            "INBOX",
+            "Archive",
+            "17",
+            super::ImapMoveOptions {
+                strict: true,
+                ..Default::default()
+            },
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run, serve)
+        })
+        .await
+        .expect("IMAP fixture deadline");
+        if allowed {
+            result.expect("scoped move succeeds");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("UIDPLUS"));
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_move_rejects_without_move_or_uidplus_before_select() {
+        assert_scoped_move("", &[], false).await;
+    }
+
+    #[tokio::test]
+    async fn scoped_move_uses_native_uid_move() {
+        assert_scoped_move(
+            "MOVE",
+            &[
+                ("SELECT \"INBOX\"", "* 1 EXISTS\r\n"),
+                ("UID MOVE 17 \"Archive\"", ""),
+            ],
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn scoped_move_uidplus_never_sends_global_expunge() {
+        assert_scoped_move(
+            "UIDPLUS",
+            &[
+                ("SELECT \"INBOX\"", "* 1 EXISTS\r\n"),
+                ("UID COPY 17 \"Archive\"", ""),
+                ("UID STORE 17 +FLAGS.SILENT (\\Deleted)", ""),
+                ("UID EXPUNGE 17", ""),
+            ],
+            true,
+        )
+        .await;
     }
 }
